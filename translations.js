@@ -859,6 +859,10 @@ export const TRANSLATIONS = {
     "Connection Timed Out": "Verbindungszeitüberschreitung",
     "Connection is NOT secure": "Verbindung ist NICHT sicher",
     "Connection is secure": "Verbindung ist sicher",
+    "DRM Content": "DRM-Inhalt",
+    "Protected Content": "Geschützter Inhalt",
+    "DRM Protected Content": "DRM-geschützter Inhalt",
+    "Protected DRM Content (Widevine) Active": "Geschützter DRM-Inhalt (Widevine) aktiv",
     "Continue where you left off": "Dort weitermachen, wo Sie aufgehört haben",
     "Contributors": "Mitwirkende",
     "Copy": "Kopieren",
@@ -1520,6 +1524,10 @@ export const TRANSLATIONS = {
     "Comprehensive": "Comprehensive",
     "Connection is NOT secure": "Connection is NOT secure",
     "Connection is secure": "Connection is secure",
+    "DRM Content": "DRM Content",
+    "Protected Content": "Protected Content",
+    "DRM Protected Content": "DRM Protected Content",
+    "Protected DRM Content (Widevine) Active": "Protected DRM Content (Widevine) Active",
     "Continue where you left off": "Continue where you left off",
     "Contributors": "Contributors",
     "Core Engine": "Core Engine",
@@ -2308,6 +2316,10 @@ export const TRANSLATIONS = {
     "Comprehensive": "Completo",
     "Connection is NOT secure": "La conexión NO es segura",
     "Connection is secure": "La conexión es segura",
+    "DRM Content": "Contenido DRM",
+    "Protected Content": "Contenido protegido",
+    "DRM Protected Content": "Contenido protegido por DRM",
+    "Protected DRM Content (Widevine) Active": "Contenido DRM protegido (Widevine) activo",
     "Continue where you left off": "Continuar donde lo dejaste",
     "Contributors": "Colaboradores",
     "Core Engine": "Motor principal",
@@ -3067,6 +3079,10 @@ export const TRANSLATIONS = {
     "Comprehensive": "Complet",
     "Connection is NOT secure": "La connexion n'est PAS sécurisée",
     "Connection is secure": "La connexion est sécurisée",
+    "DRM Content": "Contenu DRM",
+    "Protected Content": "Contenu protégé",
+    "DRM Protected Content": "Contenu protégé par DRM",
+    "Protected DRM Content (Widevine) Active": "Contenu DRM protégé (Widevine) actif",
     "Continue where you left off": "Continuer là où vous vous étiez arrêté",
     "Contributors": "Contributeurs",
     "Core Engine": "Moteur principal",
@@ -4145,6 +4161,10 @@ export const TRANSLATIONS = {
     "Close": "Close",
     "Connection is NOT secure": "Connection is NOT secure",
     "Connection is secure": "Verbinding is beveiligd",
+    "DRM Content": "DRM-inhoud",
+    "Protected Content": "Beveiligde inhoud",
+    "DRM Protected Content": "DRM-beveiligde inhoud",
+    "Protected DRM Content (Widevine) Active": "Beveiligde DRM-inhoud (Widevine) actief",
     "Copy": "Kopiëren",
     "Core Engine": "Core Engine",
     "Delete": "Delete",
@@ -4740,14 +4760,16 @@ export function applyLocalization(root = document, langOverride = null) {
       translated = t(el.getAttribute('data-i18n-en'), null, lang);
     }
 
-    el.innerHTML = translated;
+    if (el.innerHTML !== translated) {
+      el.innerHTML = translated;
+    }
   });
 
   // Re-inject version string if version placeholder exists
   const appVer = (typeof APP_VERSION !== 'undefined' ? APP_VERSION : (typeof window !== 'undefined' ? window.APP_VERSION : null));
   if (appVer) {
     root.querySelectorAll('.leef-version-val').forEach(el => {
-      el.textContent = appVer;
+      if (el.textContent !== appVer) el.textContent = appVer;
     });
   }
 
@@ -4758,7 +4780,8 @@ export function applyLocalization(root = document, langOverride = null) {
       el.setAttribute('data-i18n-placeholder-en', el.getAttribute('placeholder') || el.getAttribute('data-i18n-placeholder'));
     }
     const key = el.getAttribute('data-i18n-placeholder') || el.getAttribute('data-i18n-placeholder-en');
-    el.placeholder = t(key, null, lang);
+    const pVal = t(key, null, lang);
+    if (el.placeholder !== pVal) el.placeholder = pVal;
   });
 
   // 3. Localize Titles / Tooltips
@@ -4768,7 +4791,8 @@ export function applyLocalization(root = document, langOverride = null) {
       el.setAttribute('data-i18n-title-en', el.getAttribute('title') || el.getAttribute('data-i18n-title'));
     }
     const key = el.getAttribute('data-i18n-title') || el.getAttribute('data-i18n-title-en');
-    el.title = t(key, null, lang);
+    const tVal = t(key, null, lang);
+    if (el.title !== tVal) el.title = tVal;
   });
 
   // 4. Localize Aria Labels
@@ -4778,7 +4802,8 @@ export function applyLocalization(root = document, langOverride = null) {
       el.setAttribute('data-i18n-aria-en', el.getAttribute('aria-label') || el.getAttribute('data-i18n-aria-label'));
     }
     const key = el.getAttribute('data-i18n-aria-label') || el.getAttribute('data-i18n-aria-en');
-    el.setAttribute('aria-label', t(key, null, lang));
+    const aVal = t(key, null, lang);
+    if (el.getAttribute('aria-label') !== aVal) el.setAttribute('aria-label', aVal);
   });
 
   // 5. Dynamic search and input placeholders
@@ -4799,7 +4824,8 @@ export function applyLocalization(root = document, langOverride = null) {
   standardPlaceholders.forEach(({ id, key }) => {
     const el = document.getElementById(id);
     if (el) {
-      el.placeholder = t(key, null, lang);
+      const pVal = t(key, null, lang);
+      if (el.placeholder !== pVal) el.placeholder = pVal;
     }
   });
 

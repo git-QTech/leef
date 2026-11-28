@@ -500,8 +500,20 @@
             statusEl.textContent = `${friendlyDesc}. TECHNICAL ERROR: ${errCode || 'UNKNOWN'}`;
         }
 
-        document.getElementById('btn-reconnect').onclick = () => { if (originalUrl) window.location.href = originalUrl; else window.location.reload(); };
-        document.getElementById('btn-reconnect-game').onclick = () => { if (originalUrl) window.location.href = originalUrl; else window.location.reload(); };
+        function getSafeReconnectUrl(rawUrl) {
+            if (!rawUrl || typeof rawUrl !== 'string') return null;
+            try {
+                const parsed = new URL(rawUrl);
+                if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+                    return parsed.href;
+                }
+            } catch (e) {}
+            return null;
+        }
+        const safeOriginalUrl = getSafeReconnectUrl(originalUrl);
+
+        document.getElementById('btn-reconnect').onclick = () => { if (safeOriginalUrl) window.location.href = safeOriginalUrl; else window.location.reload(); };
+        document.getElementById('btn-reconnect-game').onclick = () => { if (safeOriginalUrl) window.location.href = safeOriginalUrl; else window.location.reload(); };
 
         // --- GAME LOGIC ---
         const leaf = document.getElementById('main-leaf');

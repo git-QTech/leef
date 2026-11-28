@@ -3,17 +3,17 @@
 
 <head>
   <meta charset="UTF-8">
-  <!-- TODO: Security — Remove 'unsafe-inline' from script-src once all inline
-       event handlers in this file are refactored to addEventListener calls.
-       This weakens CSP as a defense-in-depth layer against XSS. -->
   <meta http-equiv="Content-Security-Policy"
-    content="default-src 'self'; script-src 'self' 'unsafe-inline' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; font-src 'self' https://fonts.gstatic.com https://cdn.jsdelivr.net; img-src 'self' data: https:; connect-src 'self' https: https://raw.githubusercontent.com;">
+    content="default-src 'self'; script-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; font-src 'self' https://fonts.gstatic.com https://cdn.jsdelivr.net; img-src 'self' data: https:; connect-src 'self' https: https://raw.githubusercontent.com;">
   <title>Leef Browser</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link
-    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Outfit:wght@400;500;600&display=swap"
-    rel="stylesheet">
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Outfit:wght@400;500;600;700;800&display=swap"
+    rel="stylesheet" media="print" data-async-style="true">
+  <link
+    href="https://cdn.jsdelivr.net/npm/@fontsource/opendyslexic/index.css"
+    rel="stylesheet" media="print" data-async-style="true">
   <link rel="stylesheet" href="./style.css">
 </head>
 
@@ -75,13 +75,13 @@
         </div>
 
         <div id="drm-indicator" class="drm-indicator" style="display: none;"
-          title="Protected DRM Content (Widevine) Active">
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
+          title="Protected DRM Content (Widevine) Active" data-i18n-title="Protected DRM Content (Widevine) Active">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor">
             <path
-              d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm-1-13h2v6h-2zm0 8h2v2h-2z">
+              d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z">
             </path>
           </svg>
-          <span>DRM</span>
+          <span data-i18n="DRM">DRM</span>
         </div>
 
         <div id="site-identity-dropdown" class="site-identity-dropdown" style="display: none;">
@@ -139,6 +139,19 @@
                 <div style="display: flex; align-items: center; gap: 6px;">
                   <span id="si-gpc-status" class="gpc-badge">—</span>
                   <span id="si-gpc-timer" class="si-gpc-timer"></span>
+                </div>
+              </div>
+              <div class="si-card" id="si-drm-row" style="display: none;">
+                <div style="display: flex; align-items: center; gap: 8px;">
+                  <div class="si-card-icon" style="margin-bottom: 0;">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+                      <path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"></path>
+                    </svg>
+                  </div>
+                  <div class="si-card-label" data-i18n="DRM Content">DRM Content</div>
+                </div>
+                <div style="display: flex; align-items: center; gap: 6px;">
+                  <span id="si-drm-status" class="drm-pill active" data-i18n="Protected Content">Protected Content</span>
                 </div>
               </div>
             </div>
@@ -205,6 +218,7 @@
       </div>
 
       <div class="actions" style="position: relative;">
+        <button id="btn-topbar-update" class="topbar-update-pill" style="display: none;"></button>
         <button class="action-btn" id="btn-find-page" title="Search Page (Ctrl+F)"><svg width="20" height="20"
             viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
             stroke-linejoin="round">
@@ -523,6 +537,103 @@
         <div class="update-card">
           <div class="update-header-meta">
             <span class="changelog-badge latest" data-i18n="Latest">Latest</span>
+            <span class="changelog-badge date">November 14, 2026</span>
+          </div>
+          <h2 class="changelog-title">v1.3.0</h2>
+          <p class="changelog-desc" data-i18n="Native macOS self-updater and streamlined update flow, smarter entity-aware news tuning with automatic time decay, faster startup performance, 2026 permanent-DST timezone updates, and major browser security hardening.">Native macOS self-updater and streamlined update flow, smarter entity-aware news tuning with automatic time decay, faster startup performance, 2026 permanent-DST timezone updates, and major browser security hardening.</p>
+
+          <div class="changelog-section">
+            <div class="changelog-section-header">
+              <span class="changelog-category cross-platform" data-i18n="Cross-platform">Cross-platform</span>
+              <span class="changelog-section-title" data-i18n="macOS Updater &amp; Streamlined Update Flow">macOS Updater &amp; Streamlined Update Flow</span>
+            </div>
+            <ul>
+              <li>
+                <strong data-i18n="Native macOS Self-Updater">Native macOS Self-Updater</strong>
+                <p data-i18n="Rebuilt macOS updating from the ground up so updates download, extract, clear quarantine attributes, and replace the app bundle cleanly on restart or quit without failing on unsigned builds.">Rebuilt macOS updating from the ground up so updates download, extract, clear quarantine attributes, and replace the app bundle cleanly on restart or quit without failing on unsigned builds.</p>
+              </li>
+              <li>
+                <strong data-i18n="Persistent Restart Action &amp; Single-Download Guarantee">Persistent Restart Action &amp; Single-Download Guarantee</strong>
+                <p data-i18n="Added a persistent update pill in the top navigation bar and unified update state tracking across sessions. Once an update is downloaded, the Restart button stays accessible everywhere, Leef never asks to download the same update twice, and staged installer files clean up automatically.">Added a persistent update pill in the top navigation bar and unified update state tracking across sessions. Once an update is downloaded, the Restart button stays accessible everywhere, Leef never asks to download the same update twice, and staged installer files clean up automatically.</p>
+              </li>
+            </ul>
+          </div>
+
+          <div class="changelog-section">
+            <div class="changelog-section-header">
+              <span class="changelog-category news" data-i18n="News">News</span>
+              <span class="changelog-section-title" data-i18n="Smarter On-Device News Tuning Algorithm">Smarter On-Device News Tuning Algorithm</span>
+            </div>
+            <ul>
+              <li>
+                <strong data-i18n="Multi-Word Name &amp; Entity Recognition">Multi-Word Name &amp; Entity Recognition</strong>
+                <p data-i18n="Full names, organizations, places, teams, and compound subjects (like people's first and last names or multi-word topics) are now kept together as single topics instead of being split into separate words, while generic headline filler words are filtered out.">Full names, organizations, places, teams, and compound subjects (like people's first and last names or multi-word topics) are now kept together as single topics instead of being split into separate words, while generic headline filler words are filtered out.</p>
+              </li>
+              <li>
+                <strong data-i18n="Automatic Time Decay &amp; Story Diversity">Automatic Time Decay &amp; Story Diversity</strong>
+                <p data-i18n="Liked topics now use exponential half-life aging, impression fatigue damping, and implicit click reinforcement. One-off stories from last week naturally fade out and clean themselves up on their own, while diversity ranking prevents the 3 Hub cards from showing duplicate coverage of the same event.">Liked topics now use exponential half-life aging, impression fatigue damping, and implicit click reinforcement. One-off stories from last week naturally fade out and clean themselves up on their own, while diversity ranking prevents the 3 Hub cards from showing duplicate coverage of the same event.</p>
+              </li>
+            </ul>
+          </div>
+
+          <div class="changelog-section">
+            <div class="changelog-section-header">
+              <span class="changelog-category performance" data-i18n="Performance">Performance</span>
+              <span class="changelog-section-title" data-i18n="Startup Speed &amp; Runtime Responsiveness">Startup Speed &amp; Runtime Responsiveness</span>
+            </div>
+            <ul>
+              <li>
+                <strong data-i18n="Faster Cold Startup &amp; On-Demand Locales">Faster Cold Startup &amp; On-Demand Locales</strong>
+                <p data-i18n="Parallelized startup key checks, lazy-loaded translation dictionaries on demand instead of reading all locale files synchronously at launch, removed render-blocking CSS imports, and initialized the UI on DOMContentLoaded.">Parallelized startup key checks, lazy-loaded translation dictionaries on demand instead of reading all locale files synchronously at launch, removed render-blocking CSS imports, and initialized the UI on DOMContentLoaded.</p>
+              </li>
+              <li>
+                <strong data-i18n="Deferred Background Fetching &amp; O(1) Request Filtering">Deferred Background Fetching &amp; O(1) Request Filtering</strong>
+                <p data-i18n="Deferred non-critical background fetches (sports caches, plugin store catalog, and site identity lists) until after the initial window paint, optimized network tracker matching with Set lookups, and throttled download progress IPC.">Deferred non-critical background fetches (sports caches, plugin store catalog, and site identity lists) until after the initial window paint, optimized network tracker matching with Set lookups, and throttled download progress IPC.</p>
+              </li>
+            </ul>
+          </div>
+
+          <div class="changelog-section">
+            <div class="changelog-section-header">
+              <span class="changelog-category bug-fixes" data-i18n="Bug fixes">Bug fixes</span>
+              <span class="changelog-section-title" data-i18n="2026 Daylight Saving Time &amp; Regional Timezones">2026 Daylight Saving Time &amp; Regional Timezones</span>
+            </div>
+            <ul>
+              <li>
+                <strong data-i18n="Permanent-Offset Timezone Alignment (tzdata 2026)">Permanent-Offset Timezone Alignment (tzdata 2026)</strong>
+                <p data-i18n="Updated timezone resolution across the Hub clock, settings, and webviews for regions that discontinued seasonal clock changes in 2026 (including British Columbia, Alberta, Northwest Territories, Manitoba, Northwestern Ontario, Cuba, and Morocco/Western Sahara) so clocks no longer shift by an hour.">Updated timezone resolution across the Hub clock, settings, and webviews for regions that discontinued seasonal clock changes in 2026 (including British Columbia, Alberta, Northwest Territories, Manitoba, Northwestern Ontario, Cuba, and Morocco/Western Sahara) so clocks no longer shift by an hour.</p>
+              </li>
+            </ul>
+          </div>
+
+          <div class="changelog-section">
+            <div class="changelog-section-header">
+              <span class="changelog-category security" data-i18n="Security">Security</span>
+              <span class="changelog-section-title" data-i18n="Major Security Patch">Major Security Patch</span>
+            </div>
+            <ul>
+              <li>
+                <strong data-i18n="Renderer Isolation &amp; Strict CSP">Renderer Isolation &amp; Strict CSP</strong>
+                <p data-i18n="Hardened main window architecture with contextIsolation enabled, nodeIntegration disabled, and strict Content Security Policy. All privileged Node.js APIs are safely bridged via contextBridge.">Hardened main window architecture with contextIsolation enabled, nodeIntegration disabled, and strict Content Security Policy. All privileged Node.js APIs are safely bridged via contextBridge.</p>
+              </li>
+              <li>
+                <strong data-i18n="IPC &amp; Popup Isolation">IPC &amp; Popup Isolation</strong>
+                <p data-i18n="Eliminated privileged preload script injection into untrusted external popup windows and added strict sender validation to all IPC handlers in the main process.">Eliminated privileged preload script injection into untrusted external popup windows and added strict sender validation to all IPC handlers in the main process.</p>
+              </li>
+              <li>
+                <strong data-i18n="DOM XSS &amp; Bridge Hardening">DOM XSS &amp; Bridge Hardening</strong>
+                <p data-i18n="Neutralized multiple DOM XSS vectors across toast notifications, RSS feeds, sports widgets, and dictionary lookup. Added per-tab cryptographically random token authentication for guest-to-host console messaging.">Neutralized multiple DOM XSS vectors across toast notifications, RSS feeds, sports widgets, and dictionary lookup. Added per-tab cryptographically random token authentication for guest-to-host console messaging.</p>
+              </li>
+              <li>
+                <strong data-i18n="Default-Deny Permissions &amp; Critical Mode">Default-Deny Permissions &amp; Critical Mode</strong>
+                <p data-i18n="Implemented default-deny permission handling on application startup, domain-boundary tracker matching, and unified network request filtering ensuring Critical Mode security cannot be bypassed.">Implemented default-deny permission handling on application startup, domain-boundary tracker matching, and unified network request filtering ensuring Critical Mode security cannot be bypassed.</p>
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="update-card">
+          <div class="update-header-meta">
             <span class="changelog-badge date">October 18, 2026</span>
           </div>
           <h2 class="changelog-title">v1.2.2</h2>
@@ -1960,7 +2071,7 @@
               </svg>
               <div style="flex:1; display:flex; align-items:center; justify-content:space-between;">
                 <h3 data-i18n="Leef Software Updates">Leef Software Updates</h3>
-                <span id="update-status-badge" class="status-badge" data-i18n="[UP TO DATE]">[UP TO DATE]</span>
+                <span id="update-status-badge" class="status-badge">[UP TO DATE]</span>
               </div>
             </div>
             <p style="margin-bottom: 15px;" data-i18n="Stay up to date with the latest security fixes and features.">
@@ -1973,8 +2084,7 @@
               <label class="switch"><input type="checkbox" id="auto-check-updates" checked><span
                   class="slider"></span></label>
             </div>
-            <button class="settings-btn settings-btn-primary" id="btn-check-updates" style="width: 100%;"
-              data-i18n="Check for Updates Now">Check for Updates Now</button>
+            <button class="settings-btn settings-btn-primary" id="btn-check-updates" style="width: 100%;">Check for Updates Now</button>
           </div>
 
 
@@ -3279,15 +3389,6 @@
   </div>
   </div>
 
-  <script>
-    if (!localStorage.getItem('leef_onboarding_done')) {
-      localStorage.removeItem('leef_settings');
-      localStorage.removeItem('leef_labs_flags');
-      const overlay = document.getElementById('onboarding-overlay');
-      if (overlay) overlay.style.display = 'flex';
-    }
-  </script>
-
   <!-- First-Time Startup Onboarding -->
   <div id="onboarding-bg" class="onboarding-bg" style="display: none;"></div>
   <div id="onboarding-overlay" class="onboarding-overlay" style="display: none;">
@@ -3563,7 +3664,7 @@
           <h3 style="margin: 0; font-family: var(--font-sans); font-weight: 700;"
             data-i18n="Linguistic Diagnostic Report">Linguistic Diagnostic Report</h3>
         </div>
-        <button onclick="document.getElementById('audit-modal').style.display='none'"
+        <button id="audit-modal-close-x"
           style="background:none; border:none; font-size:1.5rem; cursor:pointer; color:#999;">&times;</button>
       </div>
       <div style="margin-bottom: 20px;">
@@ -3604,7 +3705,7 @@
       </div>
 
       <div style="display: flex; justify-content: flex-end;">
-        <button onclick="document.getElementById('audit-modal').style.display='none'"
+        <button id="audit-modal-dismiss"
           class="hub-modal-btn hub-modal-confirm" style="padding: 10px 24px;" data-i18n="Dismiss Report">Dismiss
           Report</button>
       </div>
@@ -3614,8 +3715,8 @@
   <!-- Fullscreen Update Overlay Screen -->
   <div id="update-overlay" class="update-overlay" style="display: none;">
     <div class="update-card">
-      <h1 id="update-title" data-i18n="Leef is installing as fast as it can!">Leef is installing as fast as it can!</h1>
-      <p id="update-subtitle" data-i18n="This should only take a moment...">This should only take a moment...</p>
+      <h1 id="update-title">Leef is installing as fast as it can!</h1>
+      <p id="update-subtitle">This should only take a moment...</p>
 
       <div class="update-progress-container">
         <svg class="update-progress-ring" width="200" height="200">
@@ -3626,14 +3727,12 @@
         <img class="update-leaf-icon" src="./images/icon-mark.svg" alt="Leef">
         <div class="update-progress-text" style="display: none;">
           <div id="update-percent-val">0%</div>
-          <div id="update-status-label" data-i18n="DOWNLOADING">DOWNLOADING</div>
+          <div id="update-status-label">DOWNLOADING</div>
         </div>
       </div>
 
-      <button id="btn-update-restart" class="update-btn" style="display: none;" data-i18n="Restart to Apply">Restart to
-        Apply</button>
-      <button id="btn-update-background" class="update-bg-btn" data-i18n="Update in Background">Update in
-        Background</button>
+      <button id="btn-update-restart" class="update-btn" style="display: none;">Restart to Apply</button>
+      <button id="btn-update-background" class="update-bg-btn">Update in Background</button>
     </div>
   </div>
 

@@ -1,18 +1,133 @@
-const ipcRenderer = window.require ? window.require('electron').ipcRenderer : null;
-if (typeof window.leefAPI === 'undefined' && ipcRenderer) {
-  window.leefAPI = {
-    ipc: {
-      send: (channel, ...args) => ipcRenderer.send(channel, ...args),
-      on: (channel, callback) => {
-        const sub = (event, ...args) => callback(event, ...args);
-        ipcRenderer.on(channel, sub);
-        return () => ipcRenderer.removeListener(channel, sub);
-      },
-      invoke: (channel, ...args) => ipcRenderer.invoke(channel, ...args),
-      sendSync: (channel, ...args) => ipcRenderer.sendSync(channel, ...args)
+const ipcRenderer = (window.leefAPI && window.leefAPI.ipc)
+  ? window.leefAPI.ipc
+  : {
+    send: () => { },
+    on: () => () => { },
+    invoke: () => Promise.resolve(),
+    sendSync: () => undefined
+  };
+
+// ─── TZDATA 2026 PERMANENT-OFFSET ALIGNMENT ────────────────────────────────
+// Electron 41's bundled ICU database predates tzdata 2026b–2026f, where
+// British Columbia, Alberta, Northwest Territories, Manitoba, NW Ontario,
+// Cuba, and Morocco/Western Sahara stopped or updated their 2026 DST shifts.
+const TimezoneRules2026 = (() => {
+  const NativeDateTimeFormat = Intl.DateTimeFormat;
+  const rawSystemTz = (() => {
+    try { return new NativeDateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch (e) { return 'UTC'; }
+  })();
+
+  function resolve(tz, nowMs = Date.now()) {
+    if (!tz || typeof tz !== 'string') return tz;
+    const trimmed = tz.trim();
+    // British Columbia (tzdata 2026b): permanent UTC-07:00 after 2026-03-08
+    if ((trimmed === 'America/Vancouver' || trimmed === 'Canada/Pacific') && nowMs >= Date.UTC(2026, 2, 8, 10, 0, 0)) {
+      return 'America/Dawson_Creek';
     }
+    // Alberta & Northwest Territories (tzdata 2026c / 2026d): permanent UTC-06:00 after 2026-03-08
+    if ((trimmed === 'America/Edmonton' || trimmed === 'America/Yellowknife' || trimmed === 'Canada/Mountain' || trimmed === 'America/Inuvik') && nowMs >= Date.UTC(2026, 2, 8, 9, 0, 0)) {
+      return 'America/Regina';
+    }
+    // Manitoba & Northwestern Ontario (tzdata 2026e / 2026f): permanent UTC-05:00 after 2026-03-08
+    if ((trimmed === 'America/Winnipeg' || trimmed === 'America/Rainy_River' || trimmed === 'Canada/Central') && nowMs >= Date.UTC(2026, 2, 8, 8, 0, 0)) {
+      return 'America/Coral_Harbour';
+    }
+    // Cuba (tzdata 2026f): cancelled 2026-11-01 fall-back, stays on UTC-04:00 until 2027-11-07
+    if ((trimmed === 'America/Havana' || trimmed === 'Cuba') && nowMs >= Date.UTC(2026, 2, 8, 5, 0, 0) && nowMs < Date.UTC(2027, 10, 7, 4, 0, 0)) {
+      return 'America/Puerto_Rico';
+    }
+    // Morocco & Western Sahara (tzdata 2026c): permanent UTC+00:00 from 2026-09-20
+    if ((trimmed === 'Africa/Casablanca' || trimmed === 'Africa/El_Aaiun') && nowMs >= Date.UTC(2026, 8, 20, 1, 0, 0)) {
+      return 'UTC';
+    }
+    return trimmed;
+  }
+
+  try {
+    const PatchedDateTimeFormat = function (locales, options) {
+      let requestedTz = options && options.timeZone ? String(options.timeZone).trim() : null;
+      let effectiveOptions = options;
+      if (requestedTz) {
+        const mapped = resolve(requestedTz);
+        if (mapped !== requestedTz) {
+          effectiveOptions = Object.assign({}, options, { timeZone: mapped });
+        }
+      } else {
+        const mappedSys = resolve(rawSystemTz);
+        if (mappedSys !== rawSystemTz) {
+          requestedTz = rawSystemTz;
+          effectiveOptions = Object.assign({}, options || {}, { timeZone: mappedSys });
+        }
+      }
+      const instance = new NativeDateTimeFormat(locales, effectiveOptions);
+      if (requestedTz && effectiveOptions !== options) {
+        const origResolved = instance.resolvedOptions.bind(instance);
+        instance.resolvedOptions = function () {
+          const res = origResolved();
+          res.timeZone = requestedTz;
+          return res;
+        };
+      }
+      return instance;
+    };
+    PatchedDateTimeFormat.prototype = NativeDateTimeFormat.prototype;
+    Object.setPrototypeOf(PatchedDateTimeFormat, NativeDateTimeFormat);
+    Intl.DateTimeFormat = PatchedDateTimeFormat;
+
+    ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString'].forEach(method => {
+      const orig = Date.prototype[method];
+      if (typeof orig !== 'function') return;
+      Date.prototype[method] = function (locales, options) {
+        if (options && options.timeZone) {
+          const mapped = resolve(String(options.timeZone), this.getTime());
+          if (mapped !== options.timeZone) {
+            options = Object.assign({}, options, { timeZone: mapped });
+          }
+        }
+        return orig.call(this, locales, options);
+      };
+    });
+  } catch (e) { }
+
+  return {
+    resolve,
+    getSystemTimeZone: () => rawSystemTz
+  };
+})();
+
+if (typeof window.leefAPI === 'undefined') {
+  window.leefAPI = {
+    platform: 'win32',
+    arch: 'x64',
+    versions: {},
+    ipc: ipcRenderer,
+    getMemoryUsage: () => 0,
+    getOfflinePath: () => '',
+    fetchRSS: () => Promise.reject(new Error('Unavailable')),
+    fetchESPN: () => Promise.reject(new Error('Unavailable'))
   };
 }
+
+// Onboarding check (moved from inline script in index.html for strict CSP)
+try {
+  if (!localStorage.getItem('leef_onboarding_done')) {
+    localStorage.removeItem('leef_settings');
+    localStorage.removeItem('leef_labs_flags');
+    const overlay = document.getElementById('onboarding-overlay');
+    if (overlay) overlay.style.display = 'flex';
+  }
+} catch (e) { }
+
+// Bind audit modal close buttons (moved from inline onclick in index.html for strict CSP)
+['audit-modal-close-x', 'audit-modal-dismiss'].forEach(btnId => {
+  const btn = document.getElementById(btnId);
+  if (btn) {
+    btn.addEventListener('click', () => {
+      const modal = document.getElementById('audit-modal');
+      if (modal) modal.style.display = 'none';
+    });
+  }
+});
 
 let TRANSLATIONS = {};
 
@@ -56,24 +171,29 @@ window.t = function (key, params, lang) {
   return key;
 };
 
-async function loadTranslations() {
-  try {
-    const module = await import('./translations.js');
-    TRANSLATIONS = module.TRANSLATIONS || {};
-    if (module.default) {
-      window.i18n = module.default;
-      window.t = (key, params, lang) => module.default.t(key, params, lang);
-    }
-  } catch (e) {
-    console.error("Failed to load translations dynamically", e);
+let translationsLoadPromise = null;
+function loadTranslations() {
+  if (!translationsLoadPromise) {
+    translationsLoadPromise = (async () => {
+      try {
+        const module = await import('./translations.js');
+        TRANSLATIONS = module.TRANSLATIONS || {};
+        if (module.default) {
+          window.i18n = module.default;
+          window.t = (key, params, lang) => module.default.t(key, params, lang);
+        }
+      } catch (e) {
+        console.error("Failed to load translations dynamically", e);
+      }
+    })();
   }
+  return translationsLoadPromise;
 }
 loadTranslations();
 
 function relaunchBrowser() {
   try {
-    const ipc = window.require('electron').ipcRenderer;
-    ipc.send('relaunch-app');
+    window.leefAPI.ipc.send('relaunch-app');
   } catch (e) {
     console.warn('IPC relaunch-app failed, falling back to reload', e);
     window.location.reload();
@@ -84,27 +204,36 @@ window.relaunchBrowser = relaunchBrowser;
 let APP_VERSION = '1.0.0'; // Fallback
 
 function initVersion() {
-  // Use already-running main process instead of re-fetching package.json from disk
   try {
-    const ver = window.require('electron').ipcRenderer.sendSync('get-app-version');
+    const ver = window.leefAPI.ipc.sendSync('get-app-version');
     if (ver) APP_VERSION = ver;
   } catch (e) {
     console.warn('Failed to get version via IPC:', e);
   }
   window.APP_VERSION = APP_VERSION;
   document.querySelectorAll('.leef-version-val').forEach(el => {
-    el.textContent = APP_VERSION;
+    if (el.textContent !== APP_VERSION) el.textContent = APP_VERSION;
   });
 }
 
 initVersion();
 
+// Activate non-render-blocking external font stylesheets without inline event handlers (CSP-safe)
+document.querySelectorAll('link[data-async-style]').forEach(link => {
+  if (link.sheet) {
+    link.media = 'all';
+  } else {
+    link.addEventListener('load', () => { link.media = 'all'; }, { once: true });
+  }
+});
+
 // Inject OS-specific class for CSS styling (e.g., macOS traffic lights)
-if (process.platform === 'darwin') {
+const currentPlatform = (window.leefAPI && window.leefAPI.platform) || 'win32';
+if (currentPlatform === 'darwin') {
   document.body.classList.add('mac-os');
-} else if (process.platform === 'linux') {
+} else if (currentPlatform === 'linux') {
   document.body.classList.add('linux-os');
-} else if (process.platform === 'win32') {
+} else if (currentPlatform === 'win32') {
   document.body.classList.add('win-os');
 }
 
@@ -127,11 +256,43 @@ class BrowserUtils {
     return url;
   }
 
-  // Sanitize untrusted strings before inserting into the DOM
+  // Sanitize untrusted strings before inserting into the DOM or HTML attributes
   static sanitize(str) {
-    const d = document.createElement('div');
-    d.textContent = str;
-    return d.innerHTML;
+    if (str === null || str === undefined) return '';
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  static sanitizeHttpUrl(rawUrl, fallback = '') {
+    if (typeof rawUrl !== 'string' || !rawUrl) return fallback;
+    try {
+      const parsed = new URL(rawUrl.trim());
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.href;
+      }
+    } catch (e) { }
+    return fallback;
+  }
+
+  static escapeRegExp(str) {
+    if (str === null || str === undefined) return '';
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  static isGitHubUrl(urlStr) {
+    if (typeof urlStr !== 'string' || !urlStr) return false;
+    try {
+      const parsed = new URL(urlStr);
+      const host = parsed.hostname.toLowerCase();
+      return (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+        (host === 'github.com' || host.endsWith('.github.com'));
+    } catch (e) {
+      return false;
+    }
   }
 }
 
@@ -204,9 +365,18 @@ class SettingsManager {
     // Load previously saved settings and merge with defaults
     this.currentSettings = this.loadSavedSettings();
     this.sessionInitialLanguage = this.currentSettings.language || 'en';
+    this.updateState = { status: 'idle', version: null, tag: null, percent: 0 };
+    this._manualUpdateCheckPending = false;
+    try {
+      const initialUpdate = window.leefAPI?.ipc?.sendSync('get-update-state');
+      if (initialUpdate && initialUpdate.status) {
+        this.updateState = { ...this.updateState, ...initialUpdate };
+      }
+    } catch (e) { }
     this.bindEvents();
     // Sync form elements to loaded values once DOM is ready
     this.syncUIToSettings();
+    this.syncUpdateUI();
     // Apply to main process immediately on startup
     this.sendSettingsToMain();
   }
@@ -249,33 +419,31 @@ class SettingsManager {
         if (!el.hasAttribute('data-original-html')) {
           el.setAttribute('data-original-html', el.innerHTML.trim());
         }
-        el.innerHTML = window.t ? window.t(key, null, lang) : (el.getAttribute('data-original-html') || key);
+        const translated = window.t ? window.t(key, null, lang) : (el.getAttribute('data-original-html') || key);
+        if (el.innerHTML !== translated) el.innerHTML = translated;
       });
     }
 
     // Re-inject dynamic version string
     document.querySelectorAll('.leef-version-val').forEach(el => {
-      el.textContent = APP_VERSION;
+      if (el.textContent !== APP_VERSION) el.textContent = APP_VERSION;
     });
 
     // Translate dynamic placeholders
-    const addressInput = document.getElementById('address-input');
-    if (addressInput) addressInput.placeholder = window.t("Search or enter web address");
+    const setPlaceholderIfChanged = (id, key) => {
+      const target = document.getElementById(id);
+      if (!target) return;
+      const val = window.t(key);
+      if (target.placeholder !== val) target.placeholder = val;
+    };
+    setPlaceholderIfChanged('address-input', "Search or enter web address");
+    setPlaceholderIfChanged('home-search', "Search or enter a URL...");
+    setPlaceholderIfChanged('settings-search', "Search settings...");
+    setPlaceholderIfChanged('find-input', "Find in page...");
+    setPlaceholderIfChanged('quick-links-input', 'e.g. "youtube.com"');
+    setPlaceholderIfChanged('news-word-filter-input', 'e.g. "trump", "crypto"…');
 
-    const homeSearchInput = document.getElementById('home-search');
-    if (homeSearchInput) homeSearchInput.placeholder = window.t("Search or enter a URL...");
-
-    const settingsSearchInput = document.getElementById('settings-search');
-    if (settingsSearchInput) settingsSearchInput.placeholder = window.t("Search settings...");
-
-    const findInput = document.getElementById('find-input');
-    if (findInput) findInput.placeholder = window.t("Find in page...");
-
-    const qlInput = document.getElementById('quick-links-input');
-    if (qlInput) qlInput.placeholder = window.t('e.g. "youtube.com"');
-
-    const newsFilterInput = document.getElementById('news-word-filter-input');
-    if (newsFilterInput) newsFilterInput.placeholder = window.t('e.g. "trump", "crypto"…');
+    this.syncUpdateUI();
   }
 
   syncLanguageDropdowns() {
@@ -296,6 +464,51 @@ class SettingsManager {
         }
       });
     });
+  }
+
+  populateTimezoneOptions(tzSelect) {
+    if (!tzSelect || tzSelect.dataset.populated === 'true') return;
+    tzSelect.dataset.populated = 'true';
+    const currentValue = tzSelect.value;
+    let zones = [];
+    if (typeof Intl !== 'undefined' && Intl.supportedValuesOf) {
+      try {
+        zones = Array.from(Intl.supportedValuesOf('timeZone'));
+      } catch (e) { }
+    }
+    if (!zones || zones.length === 0) {
+      zones = [
+        'UTC', 'America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles',
+        'America/Anchorage', 'Pacific/Honolulu', 'America/Toronto', 'America/Vancouver',
+        'America/Edmonton', 'America/Winnipeg', 'America/Inuvik', 'America/Halifax',
+        'America/St_Johns', 'America/Phoenix', 'America/Regina', 'America/Whitehorse',
+        'Europe/London', 'Europe/Paris', 'Europe/Berlin', 'Europe/Rome', 'Europe/Madrid',
+        'Europe/Amsterdam', 'Asia/Tokyo', 'Asia/Shanghai', 'Asia/Singapore', 'Asia/Kolkata',
+        'Asia/Dubai', 'Australia/Sydney', 'Australia/Melbourne', 'Pacific/Auckland'
+      ];
+    } else {
+      // Ensure canonical regional zones omitted by older ICU supportedValuesOf lists are available
+      const supplemental = [
+        'America/Yellowknife', 'America/Rainy_River', 'America/Atikokan',
+        'Europe/Kyiv', 'America/Nuuk'
+      ];
+      const existingSet = new Set(zones);
+      for (const sZone of supplemental) {
+        if (!existingSet.has(sZone)) zones.push(sZone);
+      }
+      zones.sort();
+    }
+    const existing = new Set(Array.from(tzSelect.options, o => o.value));
+    const frag = document.createDocumentFragment();
+    zones.forEach(tz => {
+      if (existing.has(tz)) return;
+      const opt = document.createElement('option');
+      opt.value = tz;
+      opt.textContent = tz.replace(/_/g, ' ');
+      frag.appendChild(opt);
+    });
+    tzSelect.appendChild(frag);
+    if (currentValue) tzSelect.value = currentValue;
   }
 
   syncUIToSettings() {
@@ -322,31 +535,21 @@ class SettingsManager {
     if (el('custom-greeting-name')) el('custom-greeting-name').value = s.greetingName || '';
     if (el('hub-timezone-select')) {
       const tzSelect = el('hub-timezone-select');
-      // Populate timezones once if needed
-      if (tzSelect.options.length <= 1) {
-        let zones = [];
-        if (typeof Intl !== 'undefined' && Intl.supportedValuesOf) {
-          try {
-            zones = Intl.supportedValuesOf('timeZone');
-          } catch (e) { }
-        }
-        if (!zones || zones.length === 0) {
-          zones = [
-            'UTC', 'America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles',
-            'America/Anchorage', 'America/Honolulu', 'America/Toronto', 'America/Vancouver',
-            'Europe/London', 'Europe/Paris', 'Europe/Berlin', 'Europe/Rome', 'Europe/Madrid',
-            'Europe/Amsterdam', 'Asia/Tokyo', 'Asia/Shanghai', 'Asia/Singapore', 'Asia/Kolkata',
-            'Asia/Dubai', 'Australia/Sydney', 'Australia/Melbourne', 'Pacific/Auckland'
-          ];
-        }
-        zones.forEach(tz => {
-          const opt = document.createElement('option');
-          opt.value = tz;
-          opt.textContent = tz.replace(/_/g, ' ');
-          tzSelect.appendChild(opt);
-        });
+      const savedTz = s.timezone || 'auto';
+      if (savedTz !== 'auto' && !Array.from(tzSelect.options).some(o => o.value === savedTz)) {
+        const opt = document.createElement('option');
+        opt.value = savedTz;
+        opt.textContent = savedTz.replace(/_/g, ' ');
+        tzSelect.appendChild(opt);
       }
-      tzSelect.value = s.timezone || 'auto';
+      if (!tzSelect.dataset.listenerBound) {
+        tzSelect.dataset.listenerBound = 'true';
+        const populateNow = () => this.populateTimezoneOptions(tzSelect);
+        tzSelect.addEventListener('focus', populateNow, { once: true });
+        tzSelect.addEventListener('mousedown', populateNow, { once: true });
+        setTimeout(populateNow, 3000);
+      }
+      tzSelect.value = savedTz;
     }
 
     if (el('allow-notifications')) el('allow-notifications').checked = s.allowNotifications;
@@ -395,18 +598,20 @@ class SettingsManager {
 
     // Populate About Leef build info
     try {
-      const ipc = window.require('electron').ipcRenderer;
-      const appVersion = ipc.sendSync('get-app-version') || '0.1.5';
+      const appVersion = APP_VERSION || window.leefAPI?.ipc?.sendSync('get-app-version') || '0.1.5';
       if (el('build-leef-version')) el('build-leef-version').textContent = 'v' + appVersion;
     } catch (e) {
       if (el('build-leef-version')) el('build-leef-version').textContent = 'v0.1.5';
     }
-    if (el('build-chrome-version')) el('build-chrome-version').textContent = process.versions.chrome || '—';
-    if (el('build-electron-version')) el('build-electron-version').textContent = process.versions.electron || '—';
+    const versions = (window.leefAPI && window.leefAPI.versions) || {};
+    if (el('build-chrome-version')) el('build-chrome-version').textContent = versions.chrome || '—';
+    if (el('build-electron-version')) el('build-electron-version').textContent = versions.electron || '—';
     if (el('build-platform-os')) {
       const platformNames = { win32: 'Windows', darwin: 'macOS', linux: 'Linux' };
-      const osName = platformNames[process.platform] || process.platform;
-      el('build-platform-os').textContent = `${osName} (${process.arch})`;
+      const plat = (window.leefAPI && window.leefAPI.platform) || 'win32';
+      const arch = (window.leefAPI && window.leefAPI.arch) || 'x64';
+      const osName = platformNames[plat] || plat;
+      el('build-platform-os').textContent = `${osName} (${arch})`;
     }
 
     // Apply regional spelling (Color vs Colour)
@@ -418,7 +623,7 @@ class SettingsManager {
     try {
       const labs = JSON.parse(localStorage.getItem('leef_labs_flags') || '{}');
       const settingsWithLabs = { ...this.currentSettings, labs };
-      window.require('electron').ipcRenderer.send('apply-settings', settingsWithLabs);
+      window.leefAPI.ipc.send('apply-settings', settingsWithLabs);
     } catch (e) { console.log('IPC not available', e); }
   }
 
@@ -650,7 +855,7 @@ class SettingsManager {
           const resetMsg = window.t ? window.t('⚠️ FACTORY RESET: This will clear all settings, labs, history, and bookmarks. The browser will then relaunch. Proceed?') : '⚠️ FACTORY RESET: This will clear all settings, labs, history, and bookmarks. The browser will then relaunch. Proceed?';
           if (confirm(resetMsg)) {
             localStorage.clear();
-            window.require('electron').ipcRenderer.send('recovery-action', 'rebuild-appdata');
+            window.leefAPI.ipc.send('recovery-action', 'rebuild-appdata');
           }
         } catch (e) { }
       });
@@ -676,7 +881,7 @@ class SettingsManager {
             settings: JSON.parse(localStorage.getItem('leef_settings') || '{}'),
             labs: JSON.parse(localStorage.getItem('leef_labs_flags') || '{}')
           };
-          window.require('electron').ipcRenderer.send('generate-bug-log', payload);
+          window.leefAPI.ipc.send('generate-bug-log', payload);
         } catch (e) {
           console.error('Renderer error in generate-bug-log:', e);
           btnGenerateLog.textContent = window.t ? window.t('Generate Diagnostics Log') : 'Generate Diagnostics Log';
@@ -687,7 +892,7 @@ class SettingsManager {
     if (UI.buttons.defaultBrowser) {
       UI.buttons.defaultBrowser.addEventListener('click', () => {
         try {
-          window.require('electron').ipcRenderer.send('set-default-browser');
+          window.leefAPI.ipc.send('set-default-browser');
           if (window.toastManager) window.toastManager.show('✅ Default Browser Set', 'Leef is now your default browser for http and https links.', 5000);
         } catch (e) { }
       });
@@ -699,18 +904,49 @@ class SettingsManager {
       btnCheck.addEventListener('click', () => {
         try {
           const action = btnCheck.dataset.action;
-          if (action === 'download') {
-            window.require('electron').ipcRenderer.send('start-download');
-            btnCheck.textContent = window.t ? window.t('Starting Download...') : 'Starting Download...';
-            btnCheck.disabled = true;
-          } else if (action === 'restart') {
-            window.require('electron').ipcRenderer.send('restart-to-update');
+          if (this.updateState.status === 'downloaded' || action === 'restart') {
+            this.triggerRestartToUpdate();
+          } else if (this.updateState.status === 'available' || action === 'download') {
+            this.startUpdateDownload();
+          } else if (this.updateState.status === 'downloading') {
+            const overlay = document.getElementById('update-overlay');
+            if (overlay) overlay.style.display = 'flex';
           } else {
-            window.require('electron').ipcRenderer.send('manual-update-check');
-            btnCheck.textContent = window.t ? window.t('Checking...') : 'Checking...';
-            btnCheck.disabled = true;
+            this._manualUpdateCheckPending = true;
+            this.updateState.status = 'checking';
+            this.syncUpdateUI();
+            window.leefAPI.ipc.send('manual-update-check');
           }
         } catch (e) { }
+      });
+    }
+
+    const topbarUpdateBtn = document.getElementById('btn-topbar-update');
+    if (topbarUpdateBtn) {
+      topbarUpdateBtn.addEventListener('click', () => {
+        if (this.updateState.status === 'downloaded') {
+          this.triggerRestartToUpdate();
+        } else if (this.updateState.status === 'available') {
+          this.startUpdateDownload();
+        } else if (this.updateState.status === 'downloading') {
+          const overlay = document.getElementById('update-overlay');
+          if (overlay) overlay.style.display = 'flex';
+        }
+      });
+    }
+
+    const btnOverlayRestart = document.getElementById('btn-update-restart');
+    if (btnOverlayRestart) {
+      btnOverlayRestart.addEventListener('click', () => {
+        this.triggerRestartToUpdate();
+      });
+    }
+
+    const btnOverlayBg = document.getElementById('btn-update-background');
+    if (btnOverlayBg) {
+      btnOverlayBg.addEventListener('click', () => {
+        const overlay = document.getElementById('update-overlay');
+        if (overlay) overlay.style.display = 'none';
       });
     }
 
@@ -718,13 +954,13 @@ class SettingsManager {
     if (btnRefreshAd) {
       btnRefreshAd.addEventListener('click', () => {
         try {
-          window.require('electron').ipcRenderer.send('refresh-adblock');
+          window.leefAPI.ipc.send('refresh-adblock');
         } catch (e) { }
       });
     }
 
     // IPC Listeners for v0.1.5 Transparency
-    const ipc = window.require('electron').ipcRenderer;
+    const ipc = window.leefAPI.ipc;
 
     ipc.on('bug-log-generated', (event, response) => {
       console.log('Diagnostics response:', response);
@@ -737,7 +973,7 @@ class SettingsManager {
       if (response.success) {
         if (window.toastManager) {
           window.toastManager.show('📄 Diagnostics Saved',
-            `Log saved to Downloads. It contains settings and system info, but <b>NO history or passwords</b>.<br><br><b>WARNING:</b> Only share this file with the <a href="https://forms.gle/upGc1dvPYaoBw4o96" target="_blank">bug report form</a> or <b>contact.qtech@proton.me</b>.`,
+            'Log saved to Downloads. It contains settings and system info, but NO history or passwords. WARNING: Only share this file with the official bug report form or contact.qtech@proton.me.',
             15000);
         }
 
@@ -773,108 +1009,104 @@ class SettingsManager {
       if (btn) btn.style.display = 'block';
     });
 
-    ipc.on('update-available', (event, data) => {
-      const badge = document.getElementById('update-status-badge');
-      const btn = document.getElementById('btn-check-updates');
-      const toastAction = document.getElementById('leef-toast-action');
-      const primaryBtn = document.getElementById('btn-toast-primary');
-      const secondaryBtn = document.getElementById('btn-toast-secondary');
+    ipc.on('update-state', (event, state) => {
+      if (!state || typeof state !== 'object') return;
+      this.updateState = { ...this.updateState, ...state };
+      this.syncUpdateUI();
+    });
 
-      if (btn) {
-        btn.textContent = window.t ? window.t('Check for Updates Now') : 'Check for Updates Now';
-        btn.disabled = false;
-        delete btn.dataset.action;
-        btn.style.background = '';
-        btn.style.color = '';
-      }
+    ipc.on('update-available', (event, data) => {
+      this._manualUpdateCheckPending = false;
 
       if (data === 'none') {
+        if (this.updateState.status !== 'downloaded' && this.updateState.status !== 'downloading') {
+          this.updateState.status = 'idle';
+          this.syncUpdateUI();
+        }
         if (window.toastManager) window.toastManager.show('✅ Up To Date', 'You are running the latest version of Leef.', 4000);
-        if (badge) badge.textContent = '[UP TO DATE]';
       } else if (data === 'error') {
+        if (this.updateState.status !== 'downloaded') {
+          this.updateState.status = 'error';
+          this.syncUpdateUI();
+        }
+        const overlay = document.getElementById('update-overlay');
+        if (overlay) overlay.style.display = 'none';
         if (window.toastManager) window.toastManager.show('⚠️ Check Failed', 'Could not reach the update server. Try again later.', 5000);
-      } else {
-        const displayVersion = BrowserUtils.sanitize(data.version);
-        const tag = data.tag;
-
-        if (badge) {
-          badge.textContent = '[UPDATE AVAILABLE]';
-          badge.className = 'status-badge syncing';
+      } else if (data && typeof data === 'object') {
+        const cleanVersion = String(data.version || '').replace(/^v/i, '');
+        // Never downgrade a downloaded state back to available for the same version
+        if (this.updateState.status === 'downloaded' && this.updateState.version === cleanVersion) {
+          this.syncUpdateUI();
+          return;
         }
 
-        if (btn) {
-          btn.textContent = window.t ? window.t('Download & Install {version}', { version: displayVersion }) : `Download & Install ${displayVersion}`;
-          btn.dataset.action = 'download';
-          btn.style.background = 'var(--primary-color)';
-          btn.style.color = 'white';
-        }
+        const displayVersion = BrowserUtils.sanitize(cleanVersion || data.version);
+        const tag = data.tag || `v${cleanVersion}`;
+
+        this.updateState = {
+          ...this.updateState,
+          status: 'available',
+          version: cleanVersion || data.version,
+          tag,
+          percent: 0
+        };
+        this.syncUpdateUI();
 
         if (window.toastManager) {
-          window.toastManager.show('✨ Update Found', `${displayVersion} is available. Do you want to download and install it?`, 20000);
-
-          if (toastAction && primaryBtn && secondaryBtn) {
-            toastAction.style.display = 'flex';
-            primaryBtn.style.display = 'block';
-            primaryBtn.textContent = window.t ? window.t('Download & Install') : 'Download & Install';
-            primaryBtn.onclick = () => {
-              ipc.send('start-download');
-              if (window.toastManager) window.toastManager.show('⏳ Starting Download', 'The update will download in the background.', 4000);
-            };
-
-            secondaryBtn.style.display = 'block';
-            secondaryBtn.textContent = window.t ? window.t('View on GitHub') : 'View on GitHub';
-            secondaryBtn.onclick = () => {
-              window.tabManager.createTab(`https://github.com/git-QTech/leef/releases/tag/${tag}`);
-            };
-          }
+          window.toastManager.show(
+            '✨ Update Found',
+            `${displayVersion} is available. Do you want to download and install it?`,
+            20000,
+            {
+              primaryText: 'Download & Install',
+              onPrimary: () => this.startUpdateDownload(),
+              secondaryText: 'View on GitHub',
+              onSecondary: () => {
+                if (window.tabManager) {
+                  window.tabManager.createTab(`https://github.com/git-QTech/leef/releases/tag/${encodeURIComponent(tag)}`);
+                }
+              }
+            }
+          );
         }
       }
     });
 
     ipc.on('update-download-progress', (event, progress) => {
-      const badge = document.getElementById('update-status-badge');
-      const btn = document.getElementById('btn-check-updates');
-      if (badge) {
-        badge.textContent = `[DOWNLOADING ${Math.floor(progress.percent)}%]`;
-      }
-      if (btn) {
-        const pct = Math.floor(progress.percent);
-        btn.textContent = window.t ? window.t('Downloading ({percent}%)...', { percent: pct }) : `Downloading (${pct}%)...`;
-        btn.disabled = true;
-      }
+      if (!progress || typeof progress !== 'object') return;
+      this.updateState = {
+        ...this.updateState,
+        status: 'downloading',
+        percent: Math.min(100, Math.max(0, Math.floor(Number(progress.percent) || 0))),
+        version: progress.version || this.updateState.version
+      };
+      this.syncUpdateUI();
     });
 
     ipc.on('update-downloaded', (event, info) => {
-      const badge = document.getElementById('update-status-badge');
-      const btn = document.getElementById('btn-check-updates');
-      const toastAction = document.getElementById('leef-toast-action');
-      const primaryBtn = document.getElementById('btn-toast-primary');
-      const secondaryBtn = document.getElementById('btn-toast-secondary');
-
-      if (badge) {
-        badge.textContent = '[RESTART READY]';
-        badge.className = 'status-badge active';
-      }
-
-      if (btn) {
-        btn.textContent = window.t ? window.t('Restart & Apply Update') : 'Restart & Apply Update';
-        btn.dataset.action = 'restart';
-        btn.disabled = false;
-        btn.style.background = '#17b340';
-        btn.style.color = 'white';
-      }
+      this._manualUpdateCheckPending = false;
+      const cleanVersion = String(info?.version || this.updateState.version || '').replace(/^v/i, '');
+      this.updateState = {
+        ...this.updateState,
+        status: 'downloaded',
+        version: cleanVersion || this.updateState.version,
+        tag: info?.tag || this.updateState.tag || (cleanVersion ? `v${cleanVersion}` : null),
+        percent: 100
+      };
+      this.syncUpdateUI();
 
       if (window.toastManager) {
-        window.toastManager.show('🚀 Update Ready', 'The update has been downloaded and is ready to install.', 20000);
-
-        if (toastAction && primaryBtn && secondaryBtn) {
-          toastAction.style.display = 'flex';
-          primaryBtn.textContent = window.t ? window.t('Restart Now') : 'Restart Now';
-          primaryBtn.onclick = () => {
-            ipc.send('restart-to-update');
-          };
-          secondaryBtn.style.display = 'none'; // Hide GitHub button on the final step
-        }
+        window.toastManager.show(
+          '🚀 Update Ready',
+          'The update has been downloaded and is ready to install.',
+          0,
+          {
+            primaryText: 'Restart Now',
+            onPrimary: () => this.triggerRestartToUpdate(),
+            secondaryText: 'Later',
+            onSecondary: () => { }
+          }
+        );
       }
     });
 
@@ -887,6 +1119,187 @@ class SettingsManager {
           window.toastManager.show('🛠️ Experimental Flags', 'Individual feature-flags are coming soon in future updates as part of our advanced auditing suite.', 6000);
         }
       });
+    }
+  }
+
+  startUpdateDownload() {
+    if (this.updateState.status === 'downloaded') {
+      this.syncUpdateUI();
+      return;
+    }
+    if (this.updateState.status === 'downloading') {
+      const overlay = document.getElementById('update-overlay');
+      if (overlay) overlay.style.display = 'flex';
+      this.syncUpdateUI();
+      return;
+    }
+    this.updateState.status = 'downloading';
+    this.updateState.percent = 0;
+    this.syncUpdateUI();
+    try {
+      window.leefAPI.ipc.send('start-download');
+    } catch (e) { }
+    if (window.toastManager) {
+      window.toastManager.show('⏳ Downloading Update', 'Downloading in the background. You can keep browsing.', 4000);
+    }
+  }
+
+  triggerRestartToUpdate() {
+    const btnCheck = document.getElementById('btn-check-updates');
+    const topbarBtn = document.getElementById('btn-topbar-update');
+    const overlayRestartBtn = document.getElementById('btn-update-restart');
+    const tr = (k) => (window.t ? window.t(k) : k);
+    if (btnCheck) {
+      btnCheck.textContent = tr('Restarting...');
+      btnCheck.disabled = true;
+    }
+    if (topbarBtn) {
+      topbarBtn.textContent = tr('Restarting...');
+      topbarBtn.disabled = true;
+    }
+    if (overlayRestartBtn) {
+      overlayRestartBtn.textContent = tr('Restarting...');
+      overlayRestartBtn.disabled = true;
+    }
+    try {
+      window.leefAPI.ipc.send('restart-to-update');
+    } catch (e) { }
+  }
+
+  syncUpdateUI() {
+    const tr = (k, params) => (window.t ? window.t(k, params) : k);
+    const status = this.updateState?.status || 'idle';
+    const rawVer = String(this.updateState?.version || '').replace(/^v/i, '');
+    const displayVersion = BrowserUtils.sanitize(rawVer ? `v${rawVer}` : '');
+    const pct = Math.min(100, Math.max(0, Math.floor(Number(this.updateState?.percent) || 0)));
+
+    // 1. Settings section badge & button
+    const badge = document.getElementById('update-status-badge');
+    const btn = document.getElementById('btn-check-updates');
+
+    if (badge && btn) {
+      if (status === 'checking') {
+        badge.textContent = tr('[CHECKING...]');
+        badge.className = 'status-badge syncing';
+        btn.textContent = tr('Checking...');
+        btn.disabled = true;
+        delete btn.dataset.action;
+        btn.style.background = '';
+        btn.style.color = '';
+      } else if (status === 'available') {
+        badge.textContent = tr('[UPDATE AVAILABLE]');
+        badge.className = 'status-badge syncing';
+        btn.textContent = window.t
+          ? window.t('Download & Install {version}', { version: displayVersion })
+          : `Download & Install ${displayVersion}`;
+        btn.dataset.action = 'download';
+        btn.disabled = false;
+        btn.style.background = 'var(--primary-color)';
+        btn.style.color = 'white';
+      } else if (status === 'downloading') {
+        badge.textContent = `[DOWNLOADING ${pct}%]`;
+        badge.className = 'status-badge syncing';
+        btn.textContent = window.t
+          ? window.t('Downloading ({percent}%)...', { percent: pct })
+          : `Downloading (${pct}%)...`;
+        btn.dataset.action = 'downloading';
+        btn.disabled = true;
+        btn.style.background = '';
+        btn.style.color = '';
+      } else if (status === 'downloaded') {
+        badge.textContent = tr('[RESTART READY]');
+        badge.className = 'status-badge active';
+        btn.textContent = tr('Restart & Apply Update');
+        btn.dataset.action = 'restart';
+        btn.disabled = false;
+        btn.style.background = '#17b340';
+        btn.style.color = 'white';
+      } else if (status === 'error') {
+        badge.textContent = tr('[ERROR]');
+        badge.className = 'status-badge syncing';
+        btn.textContent = tr('Check for Updates Now');
+        delete btn.dataset.action;
+        btn.disabled = false;
+        btn.style.background = '';
+        btn.style.color = '';
+      } else {
+        badge.textContent = tr('[UP TO DATE]');
+        badge.className = 'status-badge';
+        btn.textContent = tr('Check for Updates Now');
+        delete btn.dataset.action;
+        btn.disabled = false;
+        btn.style.background = '';
+        btn.style.color = '';
+      }
+    }
+
+    // 2. Persistent Topbar Update Pill (never disappears while an update is available, downloading, or ready)
+    const pill = document.getElementById('btn-topbar-update');
+    if (pill) {
+      pill.disabled = false;
+      if (status === 'available') {
+        pill.style.display = 'inline-flex';
+        pill.className = 'topbar-update-pill is-available';
+        pill.textContent = displayVersion ? `↑ ${tr('Update')} ${displayVersion}` : `↑ ${tr('Update Available')}`;
+        pill.title = tr('Download & Install');
+      } else if (status === 'downloading') {
+        pill.style.display = 'inline-flex';
+        pill.className = 'topbar-update-pill is-downloading';
+        pill.textContent = `⏳ ${pct}%`;
+        pill.title = tr('Downloading update — click for details');
+      } else if (status === 'downloaded') {
+        pill.style.display = 'inline-flex';
+        pill.className = 'topbar-update-pill is-ready';
+        pill.textContent = `↻ ${tr('Restart to Update')}`;
+        pill.title = tr('Restart & Apply Update');
+      } else {
+        pill.style.display = 'none';
+      }
+    }
+
+    // 3. Fullscreen Update Overlay
+    const overlay = document.getElementById('update-overlay');
+    const titleEl = document.getElementById('update-title');
+    const subtitleEl = document.getElementById('update-subtitle');
+    const ringBar = document.querySelector('.update-progress-ring-bar');
+    const progressText = document.querySelector('.update-progress-text');
+    const leafIcon = document.querySelector('.update-leaf-icon');
+    const percentVal = document.getElementById('update-percent-val');
+    const statusLabel = document.getElementById('update-status-label');
+    const btnRestart = document.getElementById('btn-update-restart');
+    const btnBg = document.getElementById('btn-update-background');
+
+    const circumference = 565.48;
+    if (status === 'downloading') {
+      if (ringBar) ringBar.style.strokeDashoffset = String(circumference - (pct / 100) * circumference);
+      if (progressText) progressText.style.display = 'flex';
+      if (leafIcon) leafIcon.style.display = 'none';
+      if (percentVal) percentVal.textContent = `${pct}%`;
+      if (statusLabel) statusLabel.textContent = tr('DOWNLOADING');
+      if (titleEl) titleEl.textContent = tr('Leef is installing as fast as it can!');
+      if (subtitleEl) subtitleEl.textContent = tr('This should only take a moment...');
+      if (btnRestart) btnRestart.style.display = 'none';
+      if (btnBg) {
+        btnBg.style.display = 'inline-block';
+        btnBg.textContent = tr('Update in Background');
+      }
+    } else if (status === 'downloaded') {
+      if (ringBar) ringBar.style.strokeDashoffset = '0';
+      if (progressText) progressText.style.display = 'none';
+      if (leafIcon) leafIcon.style.display = 'block';
+      if (titleEl) titleEl.textContent = tr('🚀 Update Ready');
+      if (subtitleEl) subtitleEl.textContent = tr('The update has been downloaded and is ready to install.');
+      if (btnRestart) {
+        btnRestart.style.display = 'inline-block';
+        btnRestart.disabled = false;
+        btnRestart.textContent = tr('Restart to Apply');
+      }
+      if (btnBg) {
+        btnBg.style.display = 'inline-block';
+        btnBg.textContent = tr('Later');
+      }
+    } else if (overlay && overlay.style.display !== 'none' && (status === 'idle' || status === 'error')) {
+      overlay.style.display = 'none';
     }
   }
 
@@ -944,7 +1357,7 @@ class SettingsManager {
 
       // Persist to localStorage AND send to main process
       localStorage.setItem('leef_settings', JSON.stringify(this.currentSettings));
-      window.require('electron').ipcRenderer.send('apply-settings', settingsWithLabs);
+      window.leefAPI.ipc.send('apply-settings', settingsWithLabs);
 
       // Show/update restart banner if language differs from initial session language
       const banner = document.getElementById('language-restart-banner');
@@ -1175,13 +1588,17 @@ class BookmarksManager {
       const item = document.createElement('div');
       item.className = 'bookmark-item';
       let faviconUrl = '';
-      try { faviconUrl = bm.url.includes('http') ? `https://www.google.com/s2/favicons?domain=${new URL(bm.url).hostname}&sz=32` : ''; } catch (e) { }
+      try { faviconUrl = bm.url.includes('http') ? `https://www.google.com/s2/favicons?domain=${encodeURIComponent(new URL(bm.url).hostname)}&sz=32` : ''; } catch (e) { }
 
       item.innerHTML = `
-        <img class="bookmark-favicon" src="${faviconUrl}" onerror="this.style.display='none'">
+        <img class="bookmark-favicon" src="${BrowserUtils.sanitize(faviconUrl)}">
         <div class="bookmark-title">${BrowserUtils.sanitize(bm.title)}</div>
         <button class="bookmark-delete" data-index="${i}">×</button>
       `;
+      const favImg = item.querySelector('.bookmark-favicon');
+      if (favImg) {
+        favImg.addEventListener('error', () => { favImg.style.display = 'none'; });
+      }
 
       item.addEventListener('click', (e) => {
         if (e.target.classList.contains('bookmark-delete')) return;
@@ -1570,32 +1987,93 @@ const FALLBACK_NEWS_IMG = "data:image/svg+xml;base64," + (typeof btoa !== 'undef
 
 const NEWS_STOP_WORDS = new Set([
   // English common & auxiliaries
-  'the','be','to','of','and','a','in','that','have','i','it','for','not','on','with','he','as','you','do','at',
-  'this','but','his','by','from','they','we','say','her','she','or','an','will','my','one','all','would','there',
-  'their','what','so','up','out','if','about','who','get','which','go','me','when','make','can','like','time','no',
-  'just','him','know','take','people','into','year','your','good','some','could','them','see','other','than','then',
-  'now','look','only','come','its','over','think','also','back','after','use','two','how','our','work','first','well',
-  'way','even','new','want','because','any','these','give','day','most','us','says','amid','amidst','told','breaking',
-  'read','full','story','latest','view','watch','live','update','video','photos','report','reports','news',
-  'was','were','been','being','are','has','had','did','does','done','must','should','shall','may','might','much',
-  'many','more','less','better','best','worse','worst','very','deeply','really','still','too','further','both',
-  'several','trying','tried','tries','under','doing','described','named','accused','alleged','allegations','accuser',
-  'several','since','before','while','during','between','through','down','off','again','further','thence','here',
-  'where','why','how','such','own','same','why','whose','whom','whilst','towards','toward','upon','within','without',
+  'the', 'be', 'to', 'of', 'and', 'a', 'in', 'that', 'have', 'i', 'it', 'for', 'not', 'on', 'with', 'he', 'as', 'you', 'do', 'at',
+  'this', 'but', 'his', 'by', 'from', 'they', 'we', 'say', 'her', 'she', 'or', 'an', 'will', 'my', 'one', 'all', 'would', 'there',
+  'their', 'what', 'so', 'up', 'out', 'if', 'about', 'who', 'get', 'which', 'go', 'me', 'when', 'make', 'can', 'like', 'time', 'no',
+  'just', 'him', 'know', 'take', 'people', 'into', 'year', 'your', 'good', 'some', 'could', 'them', 'see', 'other', 'than', 'then',
+  'now', 'look', 'only', 'come', 'its', 'over', 'think', 'also', 'back', 'after', 'use', 'two', 'how', 'our', 'work', 'first', 'well',
+  'way', 'even', 'new', 'want', 'because', 'any', 'these', 'give', 'day', 'most', 'us', 'says', 'amid', 'amidst', 'told', 'breaking',
+  'read', 'full', 'story', 'latest', 'view', 'watch', 'live', 'update', 'video', 'photos', 'report', 'reports', 'news',
+  'was', 'were', 'been', 'being', 'are', 'has', 'had', 'did', 'does', 'done', 'must', 'should', 'shall', 'may', 'might', 'much',
+  'many', 'more', 'less', 'better', 'best', 'worse', 'worst', 'very', 'deeply', 'really', 'still', 'too', 'further', 'both',
+  'several', 'trying', 'tried', 'tries', 'under', 'doing', 'described', 'named', 'accused', 'alleged', 'allegations', 'accuser',
+  'since', 'before', 'while', 'during', 'between', 'through', 'down', 'off', 'again', 'thence', 'here',
+  'where', 'why', 'such', 'own', 'same', 'whose', 'whom', 'whilst', 'towards', 'toward', 'upon', 'within', 'without',
+  // Headline filler & sensationalism nouns (not meaningful topics on their own)
+  'scandal', 'fallout', 'backlash', 'controversy', 'uproar', 'shock', 'shocker', 'crisis', 'drama', 'chaos', 'mystery',
+  'secret', 'secrets', 'truth', 'reason', 'reasons', 'warning', 'warnings', 'alert', 'threat', 'threats', 'clash', 'clashes',
+  'battle', 'fight', 'feud', 'debate', 'talks', 'meeting', 'summit', 'deal', 'plan', 'plans', 'push', 'move', 'moves',
+  'shift', 'change', 'changes', 'impact', 'effect', 'effects', 'result', 'results', 'future', 'history', 'record', 'records',
+  'level', 'levels', 'number', 'numbers', 'percent', 'million', 'millions', 'billion', 'billions', 'trillion',
+  'today', 'yesterday', 'tomorrow', 'tonight', 'morning', 'afternoon', 'evening', 'night', 'week', 'weeks', 'month', 'months',
+  'years', 'decade', 'final', 'finals', 'date', 'dates', 'place', 'places', 'country', 'countries', 'nation', 'nations',
+  'state', 'states', 'city', 'cities', 'town', 'world', 'global', 'local', 'national', 'international', 'official', 'officials',
+  'leader', 'leaders', 'expert', 'experts', 'police', 'officer', 'officers', 'family', 'families', 'woman', 'women', 'man', 'men',
+  'child', 'children', 'group', 'groups', 'company', 'companies', 'worker', 'workers', 'member', 'members', 'protester', 'protesters',
+  'victim', 'victims', 'suspect', 'suspects', 'source', 'sources', 'statement', 'response', 'question', 'questions', 'answer', 'answers',
+  'issue', 'issues', 'problem', 'problems', 'matter', 'thing', 'things', 'part', 'parts', 'side', 'sides', 'point', 'points',
+  'case', 'cases', 'claim', 'claims', 'blame', 'strikes', 'strike', 'unlawful', 'dead', 'death', 'deaths',
   // Dutch
-  'de','het','een','en','van','ik','te','dat','die','in','is','op','voor','met','als','zijn','er','niet','om',
-  'naar','maar','door','over','aan','uit','bij','ook','tot','je','we','hij','ze','zou','meer','worden','nieuws','werd',
-  'was','waren','zijn','heeft','hadden','hebben','kunnen','moeten','moest','al','nog','heel','veel','weer',
+  'de', 'het', 'een', 'en', 'van', 'ik', 'te', 'dat', 'die', 'in', 'is', 'op', 'voor', 'met', 'als', 'zijn', 'er', 'niet', 'om',
+  'naar', 'maar', 'door', 'over', 'aan', 'uit', 'bij', 'ook', 'tot', 'je', 'we', 'hij', 'ze', 'zou', 'meer', 'worden', 'nieuws', 'werd',
+  'was', 'waren', 'zijn', 'heeft', 'hadden', 'hebben', 'kunnen', 'moeten', 'moest', 'al', 'nog', 'heel', 'veel', 'weer',
   // German
-  'der','die','das','und','in','den','von','zu','mit','ist','im','für','auf','nicht','eine','des','ein','dem',
-  'sich','auch','nach','wie','über','aus','bei','um','durch','vom','unter','wird','haben','werden','neue','nachrichten',
-  'war','waren','hatte','hatten','kann','können','muss','müssen','soll','sehr','mehr','schon','wieder',
+  'der', 'die', 'das', 'und', 'in', 'den', 'von', 'zu', 'mit', 'ist', 'im', 'für', 'auf', 'nicht', 'eine', 'des', 'ein', 'dem',
+  'sich', 'auch', 'nach', 'wie', 'über', 'aus', 'bei', 'um', 'durch', 'vom', 'unter', 'wird', 'haben', 'werden', 'neue', 'nachrichten',
+  'war', 'waren', 'hatte', 'hatten', 'kann', 'können', 'muss', 'müssen', 'soll', 'sehr', 'mehr', 'schon', 'wieder',
   // French & Spanish
-  'le','la','les','un','une','des','du','de','et','en','dans','pour','sur','qui','que','avec','pas','plus',
-  'est','sont','fait','faire','ete','ont','aussi','tres','dans','vers','sous','par',
-  'el','los','las','un','una','unos','unas','y','de','en','por','con','para','como','pero','sobre','este',
-  'del','fue','eran','esta','estos','estas','mas','muy','hacer','hacia','desde'
+  'le', 'la', 'les', 'un', 'une', 'des', 'du', 'de', 'et', 'en', 'dans', 'pour', 'sur', 'qui', 'que', 'avec', 'pas', 'plus',
+  'est', 'sont', 'fait', 'faire', 'ete', 'ont', 'aussi', 'tres', 'dans', 'vers', 'sous', 'par',
+  'el', 'los', 'las', 'un', 'una', 'unos', 'unas', 'y', 'de', 'en', 'por', 'con', 'para', 'como', 'pero', 'sobre', 'este',
+  'del', 'fue', 'eran', 'esta', 'estos', 'estas', 'mas', 'muy', 'hacer', 'hacia', 'desde'
 ]);
+
+const HEADLINE_LEAD_STRIP = new Set([
+  'why', 'how', 'what', 'when', 'where', 'who', 'watch', 'live', 'breaking', 'update', 'analysis', 'opinion',
+  'inside', 'after', 'before', 'amid', 'despite', 'beyond', 'behind', 'exclusive', 'report', 'reports',
+  'review', 'explainer', 'look', 'listen', 'read', 'meet', 'heres', 'here', 'there', 'this', 'that', 'these', 'those',
+  'could', 'should', 'would', 'will', 'can', 'may', 'might', 'is', 'are', 'was', 'were', 'has', 'have', 'had',
+  'former', 'new', 'old', 'top', 'big', 'major', 'huge', 'local', 'global', 'world', 'daily', 'weekly', 'first', 'last'
+]);
+
+const HEADLINE_VERB_BOUNDARY = new Set([
+  'says', 'said', 'warns', 'warned', 'announces', 'announced', 'reveals', 'revealed', 'claims', 'claimed',
+  'faces', 'faced', 'calls', 'called', 'hits', 'hit', 'drops', 'dropped', 'rises', 'rose', 'falls', 'fell',
+  'slams', 'slammed', 'backs', 'backed', 'urges', 'urged', 'plans', 'planned', 'seeks', 'sought', 'vows', 'vowed',
+  'meets', 'met', 'visits', 'visited', 'joins', 'joined', 'leaves', 'left', 'wins', 'won', 'loses', 'lost',
+  'beats', 'beat', 'defeats', 'defeated', 'signs', 'signed', 'launches', 'launched', 'unveils', 'unveiled',
+  'releases', 'released', 'blocks', 'blocked', 'bans', 'banned', 'passes', 'passed', 'rejects', 'rejected',
+  'approves', 'approved', 'confirms', 'confirmed', 'denies', 'denied', 'fires', 'fired', 'hires', 'hired',
+  'arrests', 'arrested', 'charges', 'charged', 'sues', 'sued', 'investigates', 'investigated', 'probes',
+  'kills', 'killed', 'dies', 'died', 'injures', 'injured', 'strikes', 'struck', 'attacks', 'attacked',
+  'cuts', 'cut', 'raises', 'raised', 'boosts', 'boosted', 'halts', 'halted', 'delays', 'delayed', 'ends', 'ended',
+  'starts', 'started', 'begins', 'began', 'continues', 'continued', 'takes', 'took', 'gives', 'gave', 'makes', 'made',
+  'gets', 'got', 'goes', 'went', 'comes', 'came', 'wants', 'wanted', 'needs', 'needed', 'shows', 'showed', 'finds', 'found',
+  'tells', 'told', 'asks', 'asked', 'speaks', 'spoke', 'talks', 'talked', 'writes', 'wrote', 'leads', 'led',
+  'pushes', 'pushed', 'pulls', 'pulled', 'moves', 'moved', 'turns', 'turned', 'sets', 'set', 'holds', 'held',
+  'keeps', 'kept', 'brings', 'brought', 'sends', 'sent', 'orders', 'ordered', 'rules', 'ruled', 'votes', 'voted',
+  'clashed', 'sparks', 'sparked', 'triggers', 'triggered', 'threatens', 'threatened'
+]);
+
+const NEWS_COMPOUND_CONCEPTS = [
+  'artificial intelligence', 'machine learning', 'climate change', 'global warming', 'interest rates',
+  'interest rate', 'stock market', 'housing market', 'real estate', 'electric vehicles', 'electric vehicle',
+  'cyber attack', 'cyber security', 'data privacy', 'quantum computing', 'space exploration', 'minimum wage',
+  'cost of living', 'central bank', 'world cup', 'champions league', 'premier league', 'video games',
+  'open source', 'nuclear power', 'renewable energy', 'supply chain', 'middle east', 'social media',
+  'mental health', 'bird flu', 'public health', 'trade war', 'border security', 'foreign policy',
+  'human rights', 'supreme court', 'white house', 'prime minister', 'federal reserve', 'european union',
+  'united nations', 'north america', 'south america', 'british columbia', 'new york', 'los angeles',
+  'san francisco', 'wall street', 'silicon valley', 'bank of canada', 'bank of england'
+];
+
+// Decay constants:
+// - Positive topics have a 4.5-day half-life so one-off news stories naturally fade over ~1 week without manual deletion.
+// - Disliked topics have a 10-day half-life so muted subjects stay suppressed longer.
+// - Topics whose decayed magnitude drops below 0.35 are automatically pruned.
+const NEWS_HALF_LIFE_POS_MS = 4.5 * 24 * 60 * 60 * 1000;
+const NEWS_HALF_LIFE_NEG_MS = 10 * 24 * 60 * 60 * 1000;
+const NEWS_MIN_ACTIVE_WEIGHT = 0.35;
 
 class NewsService {
   constructor() {
@@ -1671,92 +2149,419 @@ class NewsService {
   }
 
   loadSmartModel() {
+    this._countedImpressionUrls = this._countedImpressionUrls || new Set();
     try {
       const data = JSON.parse(localStorage.getItem('leef_news_smart_model') || '{}');
-      return {
-        topics: data.topics || {},
-        likedUrls: data.likedUrls || {},
-        dislikedUrls: data.dislikedUrls || {}
+      const rawTopics = data.topics || {};
+      const likedUrls = data.likedUrls || {};
+      const dislikedUrls = data.dislikedUrls || {};
+      const now = Date.now();
+
+      // Determine latest interaction timestamp for migrating legacy numeric weights
+      const interactionTimes = [
+        ...Object.values(likedUrls),
+        ...Object.values(dislikedUrls)
+      ].filter(ts => typeof ts === 'number' && ts > 0 && ts <= now);
+      const fallbackUpdatedAt = interactionTimes.length > 0 ? Math.max(...interactionTimes) : now;
+
+      const normalizedTopics = {};
+      const legacyKeys = Object.keys(rawTopics);
+
+      for (const rawKey of legacyKeys) {
+        const val = rawTopics[rawKey];
+        const key = String(rawKey || '').trim().toLowerCase().replace(/['’]s$/i, '');
+        if (!key || key.length < 3 || NEWS_STOP_WORDS.has(key) || HEADLINE_LEAD_STRIP.has(key) || HEADLINE_VERB_BOUNDARY.has(key)) {
+          continue;
+        }
+        if (typeof val === 'number') {
+          if (val === 0) continue;
+          const display = key.split(/\s+/).map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+          normalizedTopics[key] = {
+            weight: Math.max(-10, Math.min(10, val)),
+            updatedAt: fallbackUpdatedAt,
+            createdAt: fallbackUpdatedAt,
+            impressions: 0,
+            clicks: 0,
+            display,
+            legacySingleWord: !key.includes(' ')
+          };
+        } else if (val && typeof val === 'object' && typeof val.weight === 'number' && val.weight !== 0) {
+          const display = val.display || key.split(/\s+/).map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+          normalizedTopics[key] = {
+            weight: Math.max(-10, Math.min(10, val.weight)),
+            updatedAt: typeof val.updatedAt === 'number' ? val.updatedAt : fallbackUpdatedAt,
+            createdAt: typeof val.createdAt === 'number' ? val.createdAt : fallbackUpdatedAt,
+            impressions: typeof val.impressions === 'number' ? val.impressions : 0,
+            clicks: typeof val.clicks === 'number' ? val.clicks : 0,
+            display,
+            legacySingleWord: !!val.legacySingleWord
+          };
+        }
+      }
+
+      const model = {
+        topics: normalizedTopics,
+        likedUrls,
+        dislikedUrls
       };
+      this.smartModel = model;
+      this.pruneStaleTopics(false);
+      return this.smartModel;
     } catch {
       return { topics: {}, likedUrls: {}, dislikedUrls: {} };
     }
+  }
+
+  getEffectiveTopicWeight(entryOrVal, now = Date.now()) {
+    if (entryOrVal === null || entryOrVal === undefined) return 0;
+    if (typeof entryOrVal === 'number') return entryOrVal;
+    const baseWeight = Number(entryOrVal.weight) || 0;
+    if (baseWeight === 0) return 0;
+
+    const updatedAt = typeof entryOrVal.updatedAt === 'number' ? entryOrVal.updatedAt : now;
+    const elapsedMs = Math.max(0, now - updatedAt);
+    const halfLifeMs = baseWeight > 0 ? NEWS_HALF_LIFE_POS_MS : NEWS_HALF_LIFE_NEG_MS;
+
+    // Exponential half-life time decay:
+    // A topic liked a week ago naturally decays to ~34% strength and auto-prunes once < 0.35.
+    const timeFactor = Math.pow(0.5, elapsedMs / halfLifeMs);
+
+    // Impression saturation / fatigue damping for positive topics:
+    // If shown repeatedly without being clicked, gradually cool down so fresh news surfaces.
+    let fatigueFactor = 1;
+    if (baseWeight > 0) {
+      const impressions = Number(entryOrVal.impressions) || 0;
+      const clicks = Number(entryOrVal.clicks) || 0;
+      const unclicked = Math.max(0, impressions - (clicks * 2));
+      if (unclicked > 2) {
+        fatigueFactor = 1 / (1 + 0.12 * (unclicked - 2));
+      }
+    }
+
+    return baseWeight * timeFactor * fatigueFactor;
+  }
+
+  pruneStaleTopics(persist = true) {
+    if (!this.smartModel || !this.smartModel.topics) return false;
+    const now = Date.now();
+    const topics = this.smartModel.topics;
+    let changed = false;
+
+    for (const [key, entry] of Object.entries(topics)) {
+      if (!entry || NEWS_STOP_WORDS.has(key) || HEADLINE_LEAD_STRIP.has(key) || HEADLINE_VERB_BOUNDARY.has(key)) {
+        delete topics[key];
+        changed = true;
+        continue;
+      }
+      const eff = this.getEffectiveTopicWeight(entry, now);
+      if (Math.abs(eff) < NEWS_MIN_ACTIVE_WEIGHT) {
+        delete topics[key];
+        changed = true;
+      }
+    }
+
+    // Prune liked/disliked URLs older than 14 days
+    const TWO_WEEKS = 14 * 24 * 60 * 60 * 1000;
+    for (const url of Object.keys(this.smartModel.likedUrls || {})) {
+      if (now - this.smartModel.likedUrls[url] > TWO_WEEKS) {
+        delete this.smartModel.likedUrls[url];
+        changed = true;
+      }
+    }
+    for (const url of Object.keys(this.smartModel.dislikedUrls || {})) {
+      if (now - this.smartModel.dislikedUrls[url] > TWO_WEEKS) {
+        delete this.smartModel.dislikedUrls[url];
+        changed = true;
+      }
+    }
+
+    if (changed && persist) {
+      this.saveSmartModel();
+    }
+    return changed;
+  }
+
+  updateTopicAffinity(rawTopic, delta, displayOverride = null) {
+    if (!rawTopic) return;
+    const key = String(rawTopic).trim().toLowerCase().replace(/\s+/g, ' ').replace(/['’]s$/i, '');
+    if (key.length < 3 || NEWS_STOP_WORDS.has(key) || HEADLINE_LEAD_STRIP.has(key) || HEADLINE_VERB_BOUNDARY.has(key)) return;
+
+    const now = Date.now();
+    const topics = this.smartModel.topics;
+    const existing = topics[key];
+    const currentEffective = existing ? this.getEffectiveTopicWeight(existing, now) : 0;
+    const nextWeight = Math.max(-10, Math.min(10, currentEffective + delta));
+
+    if (Math.abs(nextWeight) < NEWS_MIN_ACTIVE_WEIGHT) {
+      delete topics[key];
+      return;
+    }
+
+    const defaultDisplay = displayOverride || key.split(' ').map(w => w === 'of' ? 'of' : w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+    topics[key] = {
+      weight: Math.round(nextWeight * 100) / 100,
+      updatedAt: now,
+      createdAt: existing?.createdAt || now,
+      impressions: 0, // Reset saturation fatigue on explicit user feedback
+      clicks: existing?.clicks || 0,
+      display: existing?.display || defaultDisplay
+    };
+  }
+
+  // Reconcile legacy single-word split entities (e.g. "jensen" + "huang" -> "jensen huang")
+  reconcileSplitEntities(extractedEntities) {
+    const topics = this.smartModel?.topics;
+    if (!topics || !Array.isArray(extractedEntities)) return;
+    let changed = false;
+
+    for (const ent of extractedEntities) {
+      if (!ent || !ent.key || !ent.key.includes(' ')) continue;
+      const parts = ent.key.split(/\s+/);
+      if (parts.length < 2 || parts.length > 3) continue;
+      if (topics[ent.key]) continue;
+
+      const matchingParts = parts.filter(p => topics[p] && typeof topics[p] === 'object');
+      if (matchingParts.length === parts.length) {
+        const avgWeight = matchingParts.reduce((sum, p) => sum + (topics[p].weight || 0), 0) / parts.length;
+        const latestUpdate = Math.max(...matchingParts.map(p => topics[p].updatedAt || 0));
+        topics[ent.key] = {
+          weight: Math.round(avgWeight * 100) / 100,
+          updatedAt: latestUpdate || Date.now(),
+          createdAt: latestUpdate || Date.now(),
+          impressions: 0,
+          clicks: 0,
+          display: ent.display
+        };
+        parts.forEach(p => { delete topics[p]; });
+        changed = true;
+      }
+    }
+
+    if (changed) this.saveSmartModel();
   }
 
   saveSmartModel() {
     try {
       localStorage.setItem('leef_news_smart_model', JSON.stringify(this.smartModel));
       window.dispatchEvent(new CustomEvent('leef-news-smart-updated', { detail: this.smartModel }));
-    } catch (e) {}
+    } catch (e) { }
   }
 
   resetSmartPreferences() {
     this.smartModel = { topics: {}, likedUrls: {}, dislikedUrls: {} };
+    this._countedImpressionUrls = new Set();
     this.saveSmartModel();
     this.refresh();
   }
 
-  extractKeywords(title, description = '', categories = []) {
-    // Only extract keywords from headline title and explicit RSS categories.
-    // Article descriptions contain dozens of filler words and sentence fragments.
-    const selected = [];
-    const seen = new Set();
+  _cleanWordToken(raw) {
+    if (!raw) return '';
+    return String(raw)
+      .replace(/['’]s$/i, '')
+      .replace(/^[^\p{L}\p{N}-]+|[^\p{L}\p{N}-]+$/gu, '')
+      .trim();
+  }
 
-    // 1. First add explicit RSS category tags if present (e.g. "US", "Education", "Technology")
-    categories.forEach(cat => {
-      if (selected.length >= 4) return;
-      const clean = cat.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').trim();
-      if (clean.length >= 3 && !NEWS_STOP_WORDS.has(clean) && !seen.has(clean)) {
-        seen.add(clean);
-        selected.push(clean);
+  // Extract structured multi-word entities (people, places, orgs, teams), compound concepts, and salient topics
+  extractSmartEntities(title, categories = []) {
+    const results = [];
+    const seenLower = new Set();
+    const coveredWords = new Set();
+
+    const addEntry = (display, isEntity = false) => {
+      if (!display) return;
+      const clean = String(display).replace(/\s+/g, ' ').trim();
+      const lower = clean.toLowerCase();
+      if (clean.length < 3 || NEWS_STOP_WORDS.has(lower) || HEADLINE_LEAD_STRIP.has(lower) || HEADLINE_VERB_BOUNDARY.has(lower)) {
+        return;
       }
-    });
+      if (/^\d+$/.test(clean) || seenLower.has(lower)) return;
+      seenLower.add(lower);
+      lower.split(/\s+/).forEach(w => coveredWords.add(w));
+      results.push({ key: lower, display: clean, isEntity });
+    };
 
-    // 2. Identify capitalized words in title (excluding the first word if just sentence case)
-    // and salient words >= 4 chars.
-    const titleClean = (title || '').replace(/https?:\/\/\S+/g, ' ');
-    const rawWords = titleClean.split(/\s+/);
+    const titleClean = (title || '').replace(/https?:\/\/\S+/g, ' ').trim();
 
-    // Prioritize capitalized proper nouns (e.g. Cornell, University, NASA, Boeing)
-    for (let i = 0; i < rawWords.length && selected.length < 4; i++) {
-      const rw = rawWords[i];
-      const stripped = rw.replace(/[^\p{L}\p{N}]/gu, '');
-      const lower = stripped.toLowerCase();
-      if (stripped.length >= 4 && !NEWS_STOP_WORDS.has(lower) && isNaN(stripped)) {
-        // Check if capitalized term (and not merely first word unless length >= 5)
-        const isCapitalized = /^[A-Z\xC0-\xDF]/.test(stripped);
-        if (isCapitalized && (i > 0 || stripped.length >= 5)) {
-          if (!seen.has(lower)) {
-            seen.add(lower);
-            selected.push(lower);
+    // 1. Multi-word Proper Noun Entities (e.g. "Jensen Huang", "Nicolás Maduro", "Mark Carney", "Bank of Canada", "Vancouver Whitecaps")
+    const clauses = titleClean.split(/[:;|—–,!?.()\[\]\x22\u201C\u201D]+/);
+    for (const clause of clauses) {
+      const tokens = clause.trim().split(/\s+/).filter(Boolean);
+      let i = 0;
+      while (i < tokens.length) {
+        const w = this._cleanWordToken(tokens[i]);
+        const lower = w.toLowerCase();
+        const isCap = /^\p{Lu}/u.test(w) && w.length >= 2;
+        if (!isCap || NEWS_STOP_WORDS.has(lower) || HEADLINE_VERB_BOUNDARY.has(lower) || (i === 0 && HEADLINE_LEAD_STRIP.has(lower))) {
+          i++;
+          continue;
+        }
+
+        const phrase = [w];
+        let j = i + 1;
+        while (j < tokens.length && phrase.length < 4) {
+          const nextClean = this._cleanWordToken(tokens[j]);
+          const nextLower = nextClean.toLowerCase();
+          if ((nextLower === 'of' || nextLower === 'the') && j + 1 < tokens.length) {
+            const afterClean = this._cleanWordToken(tokens[j + 1]);
+            const afterLower = afterClean.toLowerCase();
+            if (/^\p{Lu}/u.test(afterClean) && !NEWS_STOP_WORDS.has(afterLower) && !HEADLINE_VERB_BOUNDARY.has(afterLower)) {
+              phrase.push(nextLower, afterClean);
+              j += 2;
+              continue;
+            }
+          }
+          if (/^\p{Lu}/u.test(nextClean) && nextClean.length >= 2 && !NEWS_STOP_WORDS.has(nextLower) && !HEADLINE_VERB_BOUNDARY.has(nextLower) && !HEADLINE_LEAD_STRIP.has(nextLower)) {
+            phrase.push(nextClean);
+            j++;
+          } else {
+            break;
+          }
+        }
+
+        if (phrase.length >= 2) {
+          addEntry(phrase.join(' '), true);
+          i = j;
+        } else {
+          i++;
+        }
+      }
+    }
+
+    // 2. Known Multi-Word Compound Concepts (e.g. "Artificial Intelligence", "Interest Rates", "Climate Change")
+    const lowerTitle = titleClean.toLowerCase();
+    for (const concept of NEWS_COMPOUND_CONCEPTS) {
+      const pattern = new RegExp('\\b' + concept.replace(/\s+/g, '\\s+') + '\\b', 'i');
+      if (pattern.test(lowerTitle)) {
+        const display = concept.split(' ').map(w => w === 'of' ? 'of' : w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+        addEntry(display, true);
+      }
+    }
+
+    // 3. Single Proper Nouns / Acronyms (not already subsumed by a multi-word entity)
+    for (const clause of clauses) {
+      const tokens = clause.trim().split(/\s+/).filter(Boolean);
+      tokens.forEach((tok, idx) => {
+        const w = this._cleanWordToken(tok);
+        const lower = w.toLowerCase();
+        if (w.length < 3 || coveredWords.has(lower)) return;
+        const isAcronym = /^[A-Z0-9]{2,6}$/.test(w) && /[A-Z]/.test(w);
+        const isProper = /^\p{Lu}\p{Ll}+/u.test(w) && (idx > 0 || !HEADLINE_LEAD_STRIP.has(lower));
+        if (isAcronym || isProper) {
+          addEntry(w, true);
+        }
+      });
+    }
+
+    // 4. Meaningful RSS categories (filtering out generic feed labels)
+    const genericCats = new Set(['news', 'top stories', 'world', 'general', 'home', 'headlines', 'article', 'articles', 'rss', 'latest']);
+    for (const cat of (categories || [])) {
+      if (!cat || typeof cat !== 'string') continue;
+      const c = cat.trim();
+      if (c.length >= 3 && c.length <= 28 && !genericCats.has(c.toLowerCase()) && !/^https?:/i.test(c)) {
+        addEntry(c, false);
+      }
+    }
+
+    // 5. Fallback salient nouns (>= 5 chars, not already covered) if fewer than 4 topics found
+    if (results.length < 4) {
+      const words = titleClean.split(/\s+/).map(w => this._cleanWordToken(w));
+      for (const w of words) {
+        if (results.length >= 5) break;
+        const lower = w.toLowerCase();
+        if (w.length >= 5 && !coveredWords.has(lower) && isNaN(w)) {
+          const display = /^[A-Z0-9]{2,}$/.test(w) ? w : (w.charAt(0).toUpperCase() + w.slice(1).toLowerCase());
+          addEntry(display, false);
+        }
+      }
+    }
+
+    this.reconcileSplitEntities(results);
+    return results.slice(0, 7);
+  }
+
+  extractKeywords(title, description = '', categories = []) {
+    return this.extractSmartEntities(title, categories).map(e => e.key);
+  }
+
+  extractSalientTopics(title, categories = []) {
+    return this.extractSmartEntities(title, categories).map(e => e.display);
+  }
+
+  scoreItem(item, now = Date.now()) {
+    const topics = this.smartModel.topics || {};
+    const activeTopicEntries = Object.entries(topics);
+    if (activeTopicEntries.length === 0) return 0;
+
+    const itemKeywords = item.keywords || [];
+    const itemKeywordSet = new Set(itemKeywords);
+    const lowerTitle = (item.title || '').toLowerCase();
+    let rawAffinity = 0;
+    const matchedTopicKeys = [];
+
+    for (const [topicKey, entry] of activeTopicEntries) {
+      const effWeight = this.getEffectiveTopicWeight(entry, now);
+      if (Math.abs(effWeight) < NEWS_MIN_ACTIVE_WEIGHT) continue;
+
+      if (itemKeywordSet.has(topicKey)) {
+        rawAffinity += effWeight;
+        matchedTopicKeys.push(topicKey);
+      } else if (topicKey.includes(' ')) {
+        // Phrase match in title or partial surname/head-noun match for multi-word entities (e.g. "Jensen Huang" -> "Huang")
+        if (lowerTitle.includes(topicKey)) {
+          rawAffinity += effWeight;
+          matchedTopicKeys.push(topicKey);
+        } else {
+          const parts = topicKey.split(/\s+/).filter(p => p.length >= 4 && !NEWS_STOP_WORDS.has(p));
+          if (parts.length > 0 && parts.some(p => itemKeywordSet.has(p))) {
+            rawAffinity += effWeight * 0.5;
+            matchedTopicKeys.push(topicKey);
           }
         }
       }
     }
 
-    // 3. If we still have fewer than 3 keywords, extract remaining meaningful title nouns
-    const remainingTokens = titleClean.toLowerCase()
-      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-      .split(/\s+/);
+    item._matchedTopics = matchedTopicKeys;
+    return rawAffinity;
+  }
 
-    for (const t of remainingTokens) {
-      if (selected.length >= 4) break;
-      if (t.length >= 4 && !NEWS_STOP_WORDS.has(t) && isNaN(t) && !seen.has(t)) {
-        seen.add(t);
-        selected.push(t);
+  recordArticleClick(item) {
+    if (!item) return;
+    const entities = this.extractSmartEntities(item.title, item.categories);
+    const now = Date.now();
+    const topics = this.smartModel.topics;
+    let changed = false;
+
+    // Reinforce any existing positive topics matched by this article
+    for (const ent of entities) {
+      if (topics[ent.key] && topics[ent.key].weight > 0) {
+        const eff = this.getEffectiveTopicWeight(topics[ent.key], now);
+        topics[ent.key].weight = Math.min(10, Math.round((eff + 0.5) * 100) / 100);
+        topics[ent.key].updatedAt = now;
+        topics[ent.key].clicks = (topics[ent.key].clicks || 0) + 1;
+        changed = true;
       }
     }
 
-    return selected;
-  }
-
-  scoreItem(item) {
-    let score = 0;
-    const topics = this.smartModel.topics || {};
-    for (const kw of item.keywords) {
-      if (topics[kw]) score += topics[kw];
+    // Subtle implicit positive signal on the primary entity when the user clicks to read a story
+    if (!changed && entities.length > 0 && entities[0].isEntity) {
+      const primary = entities[0];
+      if (!topics[primary.key]) {
+        topics[primary.key] = {
+          weight: 0.75,
+          updatedAt: now,
+          createdAt: now,
+          impressions: 1,
+          clicks: 1,
+          display: primary.display
+        };
+        changed = true;
+      }
     }
-    return score;
+
+    if (changed) {
+      this.saveSmartModel();
+    }
   }
 
   rateItem(slotIdx, delta) {
@@ -1764,16 +2569,15 @@ class NewsService {
     const item = this.allItems[itemIdx];
     if (!item) return;
 
-    const topics = this.smartModel.topics;
-    item.keywords.forEach(kw => {
-      const current = topics[kw] || 0;
-      const next = current + delta;
-      topics[kw] = Math.max(-10, Math.min(10, next));
-    });
-
     if (delta > 0) {
+      // Open topic selection modal WITHOUT pre-mutating weights so canceling makes no unwanted changes
+      // and saving doesn't double-count weights.
       this.openTopicFeedbackModal(item, slotIdx);
     } else {
+      const entities = this.extractSmartEntities(item.title, item.categories).slice(0, 3);
+      entities.forEach(ent => {
+        this.updateTopicAffinity(ent.key, delta, ent.display);
+      });
       this.smartModel.dislikedUrls[item.link] = Date.now();
       delete this.smartModel.likedUrls[item.link];
       this.saveSmartModel();
@@ -1782,59 +2586,15 @@ class NewsService {
         window.toastManager.show('👎 Preference Saved', 'Tuned for fewer stories like this on your device.', 3000);
       }
       // Immediately replace this slot
-      this.dismissCard(slotIdx);
+      this.dismissCard(slotIdx, false);
     }
-  }
-
-  extractSalientTopics(title, categories = []) {
-    const result = [];
-    const seen = new Set();
-
-    const addTopic = (str) => {
-      if (!str) return;
-      const clean = str.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '').trim();
-      const lower = clean.toLowerCase();
-      if (clean.length < 3 || NEWS_STOP_WORDS.has(lower) || !isNaN(clean) || seen.has(lower)) {
-        return;
-      }
-      seen.add(lower);
-      let formatted = clean;
-      if (!/^[A-Z0-9]{2,}$/.test(clean)) {
-        formatted = clean.charAt(0).toUpperCase() + clean.slice(1).toLowerCase();
-      }
-      result.push(formatted);
-    };
-
-    // 1. RSS category tags if present
-    (categories || []).forEach(cat => addTopic(cat));
-
-    // 2. Capitalized words & proper nouns from headline
-    const titleClean = (title || '').replace(/https?:\/\/\S+/g, ' ');
-    const rawTokens = titleClean.split(/\s+/);
-
-    rawTokens.forEach(t => {
-      const stripped = t.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
-      if (stripped.length >= 3 && /^[A-Z\xC0-\xDF]/.test(stripped)) {
-        addTopic(stripped);
-      }
-    });
-
-    // 3. Other salient words (>= 4 chars)
-    rawTokens.forEach(t => {
-      const stripped = t.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
-      if (stripped.length >= 4) {
-        addTopic(stripped);
-      }
-    });
-
-    return result.slice(0, 8);
   }
 
   openTopicFeedbackModal(item, slotIdx) {
     const modal = document.getElementById('news-topic-feedback-modal');
+    const extracted = this.extractSmartEntities(item.title, item.categories);
     if (!modal) {
-      // Fallback if modal DOM element not found
-      this.applyLikedTopics(item, item.keywords || []);
+      this.applyLikedTopics(item, extracted);
       return;
     }
 
@@ -1851,8 +2611,10 @@ class NewsService {
     }
     if (customInput) customInput.value = '';
 
-    const topics = this.extractSalientTopics(item.title, item.categories);
-    const selectedTopics = new Set(topics.map(t => t.toLowerCase()));
+    const topics = extracted.map(e => e.display);
+    const displayByLower = new Map(extracted.map(e => [e.key, e.display]));
+    // Pre-select the primary entities/phrases (up to 4) rather than every single fallback token
+    const selectedTopics = new Set(extracted.slice(0, 4).map(e => e.key));
 
     const renderChips = () => {
       if (!chipsContainer) return;
@@ -1888,12 +2650,15 @@ class NewsService {
 
     const handleAddCustom = () => {
       if (!customInput) return;
-      const val = customInput.value.trim();
+      const val = customInput.value.trim().replace(/\s+/g, ' ');
       if (!val) return;
       const lower = val.toLowerCase();
       if (!selectedTopics.has(lower)) {
-        const display = val.charAt(0).toUpperCase() + val.slice(1);
-        topics.push(display);
+        const display = val.split(' ').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+        if (!displayByLower.has(lower)) {
+          topics.push(display);
+          displayByLower.set(lower, display);
+        }
         selectedTopics.add(lower);
         renderChips();
       }
@@ -1923,7 +2688,10 @@ class NewsService {
 
     if (saveBtn) {
       saveBtn.onclick = () => {
-        const chosen = Array.from(selectedTopics);
+        const chosen = Array.from(selectedTopics).map(k => ({
+          key: k,
+          display: displayByLower.get(k) || k.split(' ').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ')
+        }));
         this.applyLikedTopics(item, chosen);
         cleanup();
       };
@@ -1934,12 +2702,20 @@ class NewsService {
   }
 
   applyLikedTopics(item, chosenTopics) {
-    const topics = this.smartModel.topics;
+    const normalizedChosen = (chosenTopics || []).map(entry => {
+      if (typeof entry === 'string') {
+        const key = entry.toLowerCase().trim();
+        return {
+          key,
+          display: entry.split(' ').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ')
+        };
+      }
+      return entry;
+    });
 
-    // Boost only user-approved topics
-    chosenTopics.forEach(kw => {
-      const current = topics[kw] || 0;
-      topics[kw] = Math.max(-10, Math.min(10, current + 2));
+    // Boost only user-approved topics/entities
+    normalizedChosen.forEach(ent => {
+      this.updateTopicAffinity(ent.key, 2, ent.display);
     });
 
     this.smartModel.likedUrls[item.link] = Date.now();
@@ -1947,9 +2723,9 @@ class NewsService {
     this.saveSmartModel();
 
     if (window.toastManager) {
-      if (chosenTopics.length > 0) {
-        const displayList = chosenTopics.slice(0, 3).map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(', ');
-        const suffix = chosenTopics.length > 3 ? ` +${chosenTopics.length - 3} more` : '';
+      if (normalizedChosen.length > 0) {
+        const displayList = normalizedChosen.slice(0, 3).map(e => e.display).join(', ');
+        const suffix = normalizedChosen.length > 3 ? ` +${normalizedChosen.length - 3} more` : '';
         const pattern = window.t ? window.t('Tuned feed for: {topics}') : 'Tuned feed for: {topics}';
         const msg = pattern.replace('{topics}', displayList + suffix);
         window.toastManager.show('👍 Preference Saved', msg, 3500);
@@ -1974,50 +2750,15 @@ class NewsService {
     this.loadNews();
   }
 
-  fetchFeedUrl(url, maxRedirects = 3) {
-    return new Promise((resolve, reject) => {
-      if (maxRedirects <= 0) return reject(new Error('Too many redirects'));
-      try {
-        const parsed = new URL(url);
-        const mod = parsed.protocol === 'http:' ? window.require('http') : window.require('https');
-        const options = {
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 LeefBrowser/1.0',
-            'Accept': 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*',
-            'Cache-Control': 'no-cache'
-          }
-        };
-        const req = mod.get(url, options, (res) => {
-          if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-            let next = res.headers.location;
-            if (!next.startsWith('http')) next = new URL(next, url).toString();
-            res.resume();
-            return this.fetchFeedUrl(next, maxRedirects - 1).then(resolve).catch(reject);
-          }
-          if (res.statusCode < 200 || res.statusCode >= 300) {
-            res.resume();
-            return reject(new Error(`HTTP status ${res.statusCode}`));
-          }
-          const chunks = [];
-          let size = 0;
-          const MAX_BYTES = 1024 * 1024;
-          res.on('data', chunk => {
-            size += chunk.length;
-            if (size < MAX_BYTES) chunks.push(chunk);
-          });
-          res.on('end', () => {
-            resolve(Buffer.concat(chunks).toString('utf8'));
-          });
-        });
-        req.on('error', reject);
-        req.setTimeout(8000, () => {
-          req.destroy();
-          reject(new Error('Feed timeout'));
-        });
-      } catch (err) {
-        reject(err);
-      }
-    });
+  async fetchFeedUrl(url) {
+    const safeUrl = BrowserUtils.sanitizeHttpUrl(url, '');
+    if (!safeUrl) throw new Error('Invalid feed URL');
+    if (window.leefAPI && typeof window.leefAPI.fetchRSS === 'function') {
+      return await window.leefAPI.fetchRSS(safeUrl);
+    }
+    const res = await fetch(safeUrl);
+    if (!res.ok) throw new Error(`HTTP status ${res.status}`);
+    return await res.text();
   }
 
   parseFeedXml(data, feedMeta = {}) {
@@ -2045,9 +2786,10 @@ class NewsService {
     const sourceId = feedMeta.id || 'custom';
 
     // Channel-level logo fallback (e.g. DW provides <image><url>...</url></image>)
-    const channelImg = xml.querySelector('channel > image > url')?.textContent?.trim() ||
-                       xml.querySelector('image > url')?.textContent?.trim() ||
-                       xml.querySelector('image')?.getAttribute('rdf:about') || '';
+    const rawChannelImg = xml.querySelector('channel > image > url')?.textContent?.trim() ||
+      xml.querySelector('image > url')?.textContent?.trim() ||
+      xml.querySelector('image')?.getAttribute('rdf:about') || '';
+    const channelImg = BrowserUtils.sanitizeHttpUrl(rawChannelImg, '');
 
     // Check RSS / RDF items
     const rawItems = xml.querySelectorAll('item');
@@ -2055,12 +2797,9 @@ class NewsService {
       rawItems.forEach(item => {
         const title = item.querySelector('title')?.textContent?.trim() || 'News Headline';
         const rawLink = item.querySelector('link')?.textContent?.trim() ||
-                        item.getAttribute('rdf:about') ||
-                        item.querySelector('guid')?.textContent?.trim() || '';
-        let link = '';
-        if (rawLink.startsWith('http://') || rawLink.startsWith('https://')) {
-          link = rawLink;
-        }
+          item.getAttribute('rdf:about') ||
+          item.querySelector('guid')?.textContent?.trim() || '';
+        const link = BrowserUtils.sanitizeHttpUrl(rawLink, '');
         const desc = item.querySelector('description')?.textContent?.trim() || '';
         const cats = Array.from(item.querySelectorAll('category')).map(c => c.textContent?.trim()).filter(Boolean);
 
@@ -2087,16 +2826,10 @@ class NewsService {
           }
         }
 
-        if (!imgSrc && channelImg && (channelImg.startsWith('http://') || channelImg.startsWith('https://'))) {
-          imgSrc = channelImg;
-        }
-
-        if (!imgSrc) {
-          imgSrc = FALLBACK_NEWS_IMG;
-        }
+        imgSrc = BrowserUtils.sanitizeHttpUrl(imgSrc, '') || channelImg || FALLBACK_NEWS_IMG;
 
         const pubDateStr = item.querySelector('pubDate')?.textContent?.trim() ||
-                           item.querySelector('dc\\:date, date')?.textContent?.trim() || '';
+          item.querySelector('dc\\:date, date')?.textContent?.trim() || '';
         const pubTimestamp = pubDateStr ? Date.parse(pubDateStr) : 0;
 
         if (title && link) {
@@ -2125,7 +2858,8 @@ class NewsService {
       entries.forEach(entry => {
         const title = entry.querySelector('title')?.textContent?.trim() || 'News Headline';
         const linkEl = entry.querySelector('link[rel="alternate"]') || entry.querySelector('link');
-        const link = linkEl?.getAttribute('href') || linkEl?.textContent?.trim() || '';
+        const rawLink = linkEl?.getAttribute('href') || linkEl?.textContent?.trim() || '';
+        const link = BrowserUtils.sanitizeHttpUrl(rawLink, '');
         const summary = entry.querySelector('summary')?.textContent || entry.querySelector('content')?.textContent || '';
         const cats = Array.from(entry.querySelectorAll('category')).map(c => c.getAttribute('term') || c.textContent?.trim()).filter(Boolean);
 
@@ -2143,16 +2877,10 @@ class NewsService {
           }
         }
 
-        if (!imgSrc && channelImg && (channelImg.startsWith('http://') || channelImg.startsWith('https://'))) {
-          imgSrc = channelImg;
-        }
-
-        if (!imgSrc) {
-          imgSrc = FALLBACK_NEWS_IMG;
-        }
+        imgSrc = BrowserUtils.sanitizeHttpUrl(imgSrc, '') || channelImg || FALLBACK_NEWS_IMG;
 
         const pubDateStr = entry.querySelector('published')?.textContent?.trim() ||
-                           entry.querySelector('updated')?.textContent?.trim() || '';
+          entry.querySelector('updated')?.textContent?.trim() || '';
         const pubTimestamp = pubDateStr ? Date.parse(pubDateStr) : 0;
 
         if (title && link) {
@@ -2297,6 +3025,8 @@ class NewsService {
 
       const filters = (window.settingsManager?.currentSettings?.newsWordFilters || []).map(w => w.toLowerCase());
       this.allItems = [];
+      this.pruneStaleTopics(true);
+      const now = Date.now();
 
       for (const item of rawParsedItems) {
         if (this.dismissedHeadlines[item.link]) continue;
@@ -2307,36 +3037,98 @@ class NewsService {
         }
 
         item.keywords = this.extractKeywords(item.title, item.description, item.categories);
-        item.score = this.scoreItem(item);
+        item.score = this.scoreItem(item, now);
         this.allItems.push(item);
       }
 
-      // Calculate final score:
+      // Calculate final score with multi-factor ranking:
       // 1. Base round tier: Round 0 headlines from each source get 100, Round 1 gets 88, etc.
-      // 2. Custom RSS bonus (+12): Curated user feeds get top prominence!
-      // 3. Topic boost (+20 per liked topic level): Liked topics rise to the top from ANY source!
+      // 2. Article freshness bonus: Fresh articles (<24h old) get up to +14, older stories (>48h) decay.
+      // 3. Custom RSS bonus (+12): Curated user feeds get top prominence!
+      // 4. Diminishing-returns logarithmic topic affinity with half-life decay & saturation damping.
       this.allItems.forEach((item, idx) => {
         const round = item._feedRound !== undefined ? item._feedRound : Math.floor(idx / Math.max(1, feedBuckets.length));
         const baseRank = Math.max(10, 100 - (round * 12));
         const customBonus = item.isCustom ? 12 : 0;
-        const topicBoost = (item.score || 0) * 10;
 
-        item.finalScore = baseRank + customBonus + topicBoost;
+        let freshnessBonus = 0;
+        if (item.pubDate && item.pubDate > 0 && item.pubDate <= now + 3600000) {
+          const ageHours = Math.max(0, (now - item.pubDate) / (60 * 60 * 1000));
+          if (ageHours <= 24) {
+            freshnessBonus = (1 - (ageHours / 24)) * 14;
+          } else if (ageHours > 48) {
+            freshnessBonus = -Math.min(20, (ageHours - 48) * 0.4);
+          }
+        }
+
+        const rawTopicScore = item.score || 0;
+        const topicBoost = rawTopicScore === 0
+          ? 0
+          : Math.sign(rawTopicScore) * Math.log1p(Math.abs(rawTopicScore)) * 22;
+
+        item.finalScore = baseRank + freshnessBonus + customBonus + topicBoost;
       });
 
-      // Sort by finalScore descending (shows user curated feeds + fresh mixed headlines + liked topics)
+      // Sort by finalScore descending
       this.allItems.sort((a, b) => b.finalScore - a.finalScore);
 
-      this.shownIndices = [];
-      for (let i = 0; i < Math.min(this.allItems.length, 3); i++) {
-        this.shownIndices.push(i);
-      }
+      // Select top 3 with MMR-style topic diversity so all 3 cards aren't redundant coverage of the same story
+      this.shownIndices = this.selectDiverseTopIndices(3);
       this.renderCards();
     } catch (e) {
       this.isLoading = false;
       const failMsg = window.t ? window.t('Failed to load latest news.') : 'Failed to load latest news.';
       container.innerHTML = `<p style="opacity: 0.6; padding-left: 10px;">${failMsg}</p>`;
     }
+  }
+
+  selectDiverseTopIndices(count = 3, excludeIndices = null) {
+    const selected = [];
+    const excluded = excludeIndices ? new Set(excludeIndices) : new Set();
+
+    while (selected.length < count && selected.length < this.allItems.length) {
+      let bestIdx = -1;
+      let bestAdjustedScore = -Infinity;
+
+      for (let i = 0; i < this.allItems.length; i++) {
+        if (excluded.has(i) || selected.includes(i)) continue;
+        const candidate = this.allItems[i];
+        if (!candidate || this.dismissedHeadlines[candidate.link]) continue;
+
+        let diversityPenalty = 0;
+        const candKws = candidate.keywords || [];
+        const candPrimary = candKws[0] || '';
+
+        for (const chosenIdx of selected) {
+          const chosen = this.allItems[chosenIdx];
+          if (!chosen) continue;
+          const chosenKws = chosen.keywords || [];
+          const chosenSet = new Set(chosenKws);
+          if (candPrimary && candPrimary === chosenKws[0]) {
+            diversityPenalty += 28;
+          } else if (candKws.length > 0 && chosenKws.length > 0) {
+            let overlap = 0;
+            for (const kw of candKws) {
+              if (chosenSet.has(kw)) overlap++;
+            }
+            if (overlap >= 2 || (overlap / Math.min(candKws.length, chosenKws.length)) >= 0.5) {
+              diversityPenalty += 22;
+            }
+          }
+        }
+
+        const adjusted = (candidate.finalScore || 0) - diversityPenalty;
+        if (adjusted > bestAdjustedScore) {
+          bestAdjustedScore = adjusted;
+          bestIdx = i;
+        }
+      }
+
+      if (bestIdx === -1) break;
+      selected.push(bestIdx);
+    }
+
+    return selected;
   }
 
   renderCards() {
@@ -2357,31 +3149,58 @@ class NewsService {
       privacyBadge.style.display = isClassic ? 'none' : 'inline-flex';
     }
 
+    let impressionsUpdated = false;
+    this._countedImpressionUrls = this._countedImpressionUrls || new Set();
+
     this.shownIndices.forEach((itemIdx, slotIdx) => {
       const item = this.allItems[itemIdx];
       if (!item) return;
+
+      // Track topic impressions once per unique shown story so unclicked topics gradually saturate
+      if (item.link && !this._countedImpressionUrls.has(item.link)) {
+        this._countedImpressionUrls.add(item.link);
+        const matched = item._matchedTopics || [];
+        const topics = this.smartModel?.topics || {};
+        for (const tk of matched) {
+          if (topics[tk] && typeof topics[tk] === 'object' && topics[tk].weight > 0) {
+            topics[tk].impressions = (topics[tk].impressions || 0) + 1;
+            impressionsUpdated = true;
+          }
+        }
+      }
 
       const isLiked = !!this.smartModel.likedUrls[item.link];
       const card = document.createElement('div');
       card.className = 'news-card';
       card.setAttribute('data-url', item.link);
 
+      const safeDontCare = BrowserUtils.sanitize(dontCareText);
+      const safeMoreTitle = BrowserUtils.sanitize(moreTitle);
+      const safeLessTitle = BrowserUtils.sanitize(lessTitle);
+      const safeDismissTitle = BrowserUtils.sanitize(dismissTitle);
+      const safeMoreText = BrowserUtils.sanitize(moreText);
+      const safeLessText = BrowserUtils.sanitize(lessText);
+      const safeImgSrc = BrowserUtils.sanitize(BrowserUtils.sanitizeHttpUrl(item.imgSrc, FALLBACK_NEWS_IMG));
+      const safeColor = BrowserUtils.sanitize(item.sourceColor);
+      const safeBg = BrowserUtils.sanitize(item.sourceBg);
+      const safeBorder = BrowserUtils.sanitize(item.sourceBorder);
+
       const actionsHtml = isClassic
-        ? `<button class="news-action-btn btn-news-dismiss-classic" data-slot="${slotIdx}" title="${dontCareText}" data-i18n="I Don't Care">${dontCareText}</button>`
+        ? `<button class="news-action-btn btn-news-dismiss-classic" data-slot="${slotIdx}" title="${safeDontCare}" data-i18n="I Don't Care">${safeDontCare}</button>`
         : `
-          <button class="news-action-btn btn-news-more ${isLiked ? 'active-liked' : ''}" data-slot="${slotIdx}" title="${moreTitle}" data-i18n-title="Show more stories like this">👍 <span data-i18n="More">${moreText}</span></button>
-          <button class="news-action-btn btn-news-less" data-slot="${slotIdx}" title="${lessTitle}" data-i18n-title="Show fewer stories like this">👎 <span data-i18n="Less">${lessText}</span></button>
-          <button class="news-dismiss-btn" data-slot="${slotIdx}" title="${dismissTitle}" data-i18n-title="Dismiss story">✕</button>
+          <button class="news-action-btn btn-news-more ${isLiked ? 'active-liked' : ''}" data-slot="${slotIdx}" title="${safeMoreTitle}" data-i18n-title="Show more stories like this">👍 <span data-i18n="More">${safeMoreText}</span></button>
+          <button class="news-action-btn btn-news-less" data-slot="${slotIdx}" title="${safeLessTitle}" data-i18n-title="Show fewer stories like this">👎 <span data-i18n="Less">${safeLessText}</span></button>
+          <button class="news-dismiss-btn" data-slot="${slotIdx}" title="${safeDismissTitle}" data-i18n-title="Dismiss story">✕</button>
         `;
 
       card.innerHTML = `
-        <img src="${item.imgSrc}" alt="News" class="news-img" loading="lazy" onerror="this.onerror=null; this.src='${FALLBACK_NEWS_IMG}';">
+        <img src="${safeImgSrc}" alt="News" class="news-img" loading="lazy">
         <div class="news-content">
           <p class="news-title">${BrowserUtils.sanitize(item.title)}</p>
           <div class="news-bottom">
             <div class="news-source">
-              <span class="news-source-pill" style="color: ${item.sourceColor}; background: ${item.sourceBg}; border: 1px solid ${item.sourceBorder};">
-                <span class="news-source-dot" style="background-color: ${item.sourceColor};"></span>
+              <span class="news-source-pill" style="color: ${safeColor}; background: ${safeBg}; border: 1px solid ${safeBorder};">
+                <span class="news-source-dot" style="background-color: ${safeColor};"></span>
                 ${BrowserUtils.sanitize(item.sourceName || 'News')}
               </span>
               <svg class="external-icon" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" style="margin-left: 5px; opacity: 0.65;"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
@@ -2393,14 +3212,23 @@ class NewsService {
         </div>
       `;
 
+      const newsImg = card.querySelector('.news-img');
+      if (newsImg) {
+        newsImg.addEventListener('error', function onImgErr() {
+          newsImg.removeEventListener('error', onImgErr);
+          newsImg.src = FALLBACK_NEWS_IMG;
+        });
+      }
+
       card.addEventListener('click', (e) => {
         if (e.target.closest('.news-actions') || e.target.closest('.news-action-btn') || e.target.closest('.news-dismiss-btn')) return;
+        this.recordArticleClick(item);
         if (window.tabManager) window.tabManager.navigateToUrl(item.link);
       });
 
       card.querySelector('.btn-news-dismiss-classic')?.addEventListener('click', (e) => {
         e.stopPropagation();
-        this.dismissCard(slotIdx);
+        this.dismissCard(slotIdx, true);
       });
 
       card.querySelector('.btn-news-more')?.addEventListener('click', (e) => {
@@ -2415,35 +3243,54 @@ class NewsService {
 
       card.querySelector('.news-dismiss-btn')?.addEventListener('click', (e) => {
         e.stopPropagation();
-        this.dismissCard(slotIdx);
+        this.dismissCard(slotIdx, true);
       });
 
       this.container.appendChild(card);
     });
+
+    if (impressionsUpdated) {
+      try {
+        localStorage.setItem('leef_news_smart_model', JSON.stringify(this.smartModel));
+      } catch (e) { }
+    }
 
     if (window.sportsSvc && window.sportsSvc.lastChips && window.sportsSvc.lastChips.length > 0) {
       window.sportsSvc._render(window.sportsSvc.lastChips);
     }
   }
 
-  dismissCard(slotIdx) {
+  dismissCard(slotIdx, applyDismissCoolDown = true) {
     const itemIdx = this.shownIndices[slotIdx];
     const item = this.allItems[itemIdx];
     if (item) {
       this.dismissedHeadlines[item.link] = Date.now();
       this.saveDismissed();
-    }
 
-    const currentShown = new Set(this.shownIndices);
-    let replacement = -1;
-    for (let i = 0; i < this.allItems.length; i++) {
-      if (!currentShown.has(i) && !this.dismissedHeadlines[this.allItems[i].link]) {
-        replacement = i;
-        break;
+      // If user explicitly dismisses a card matching a positive topic, gently cool down that topic
+      // so old or over-shown news naturally steps back without needing manual deletion.
+      if (applyDismissCoolDown) {
+        const matched = item._matchedTopics || [];
+        const topics = this.smartModel?.topics || {};
+        let cooled = false;
+        for (const tk of matched) {
+          if (topics[tk] && typeof topics[tk] === 'object' && topics[tk].weight > 0) {
+            topics[tk].weight = Math.round(topics[tk].weight * 0.78 * 100) / 100;
+            topics[tk].impressions = (topics[tk].impressions || 0) + 2;
+            cooled = true;
+          }
+        }
+        if (cooled) {
+          this.pruneStaleTopics(true);
+        }
       }
     }
 
-    if (replacement !== -1) {
+    const otherShown = this.shownIndices.filter((_, idx) => idx !== slotIdx);
+    const diversePick = this.selectDiverseTopIndices(otherShown.length + 1, this.shownIndices);
+    const replacement = diversePick.find(idx => !this.shownIndices.includes(idx));
+
+    if (replacement !== undefined && replacement !== -1) {
       this.shownIndices[slotIdx] = replacement;
       this.renderCards();
     } else {
@@ -2488,20 +3335,26 @@ class LeagueMetaCache {
     return null;
   }
 
+  static async fetchESPNJson(url) {
+    try {
+      if (window.leefAPI && typeof window.leefAPI.fetchESPN === 'function') {
+        return await window.leefAPI.fetchESPN(url);
+      }
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      return await res.json();
+    } catch (e) {
+      return null;
+    }
+  }
+
   // Fetch live from ESPN scoreboard (already called during refresh), cache & return
   static async fetch(sport, slug) {
     const cached = LeagueMetaCache.get(slug);
     if (cached) return cached;
 
-    const https = window.require('https');
-    const url = `https://site.api.espn.com/apis/site/v2/sports/${sport}/${slug}/scoreboard`;
-    const data = await new Promise(resolve => {
-      https.get(url, { headers: { 'User-Agent': 'LeefBrowser/1.0', Accept: 'application/json' } }, res => {
-        const chunks = [];
-        res.on('data', c => chunks.push(c));
-        res.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString())); } catch { resolve(null); } });
-      }).on('error', () => resolve(null));
-    });
+    const url = `https://site.api.espn.com/apis/site/v2/sports/${encodeURIComponent(sport)}/${encodeURIComponent(slug)}/scoreboard`;
+    const data = await LeagueMetaCache.fetchESPNJson(url);
 
     if (!data) return null;
     const league = data.leagues?.[0];
@@ -2622,19 +3475,10 @@ class SportsService {
     });
 
     const chips = [];
-    const https = window.require('https');
-
-    const fetchJSON = (url) => new Promise((resolve) => {
-      https.get(url, { headers: { 'User-Agent': 'LeefBrowser/1.0', Accept: 'application/json' } }, res => {
-        const chunks = [];
-        res.on('data', c => chunks.push(c));
-        res.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString())); } catch { resolve(null); } });
-      }).on('error', () => resolve(null));
-    });
 
     for (const [slug, { sport, teams }] of Object.entries(byLeague)) {
-      const url = `https://site.api.espn.com/apis/site/v2/sports/${sport}/${slug}/scoreboard?_t=${Date.now()}`;
-      const data = await fetchJSON(url);
+      const url = `https://site.api.espn.com/apis/site/v2/sports/${encodeURIComponent(sport)}/${encodeURIComponent(slug)}/scoreboard?_t=${Date.now()}`;
+      const data = await LeagueMetaCache.fetchESPNJson(url);
       if (!data || !data.events) continue;
 
       const followedIds = new Set(teams.map(t => String(t.teamId)));
@@ -2727,16 +3571,16 @@ class SportsService {
         chips.push({
           homeAbbr: home.team.abbreviation,
           awayAbbr: away.team.abbreviation,
-          homeLogo: home.team.logo,
-          awayLogo: away.team.logo,
+          homeLogo: BrowserUtils.sanitizeHttpUrl(home.team.logo, ''),
+          awayLogo: BrowserUtils.sanitizeHttpUrl(away.team.logo, ''),
           homeScore: isLive || isOver ? home.score : null,
           awayScore: isLive || isOver ? away.score : null,
           homeShootoutScore: home.shootoutScore,
           awayShootoutScore: away.shootoutScore,
           homeWinner: home.winner,
           awayWinner: away.winner,
-          homeColor: '#' + (home.team.color || '17b340'),
-          awayColor: '#' + (away.team.color || '17b340'),
+          homeColor: '#' + String(home.team.color || '17b340').replace(/[^0-9a-fA-F]/g, ''),
+          awayColor: '#' + String(away.team.color || '17b340').replace(/[^0-9a-fA-F]/g, ''),
           clock: displayClock,
           isLive,
           isOver,
@@ -2786,7 +3630,7 @@ class SportsService {
       const isHomeGoal = oldChip && oldChip.homeScore !== null && chip.homeScore !== null && parseInt(chip.homeScore) > parseInt(oldChip.homeScore);
       const isAwayGoal = oldChip && oldChip.awayScore !== null && chip.awayScore !== null && parseInt(chip.awayScore) > parseInt(oldChip.awayScore);
 
-      let card = container.querySelector(`.news-card-score[data-match-key="${matchKey}"]`);
+      let card = Array.from(container.querySelectorAll('.news-card-score')).find(el => el.dataset.matchKey === matchKey);
       if (!card) {
         card = document.createElement('div');
         card.dataset.matchKey = matchKey;
@@ -2813,6 +3657,19 @@ class SportsService {
         if (awayWinner) homeLoser = true;
       }
 
+      const safeLeagueEmoji = BrowserUtils.sanitize(chip.leagueEmoji);
+      const safeLeagueName = BrowserUtils.sanitize(chip.leagueName);
+      const safeGroupNote = BrowserUtils.sanitize(chip.groupNote);
+      const safeAwayLogo = BrowserUtils.sanitize(BrowserUtils.sanitizeHttpUrl(chip.awayLogo, ''));
+      const safeAwayAbbr = BrowserUtils.sanitize(chip.awayAbbr);
+      const safeAwayScore = chip.awayScore !== null ? BrowserUtils.sanitize(chip.awayScore) : null;
+      const safeAwayShootout = chip.awayShootoutScore !== undefined ? BrowserUtils.sanitize(chip.awayShootoutScore) : undefined;
+      const safeClock = BrowserUtils.sanitize(chip.clock);
+      const safeHomeLogo = BrowserUtils.sanitize(BrowserUtils.sanitizeHttpUrl(chip.homeLogo, ''));
+      const safeHomeAbbr = BrowserUtils.sanitize(chip.homeAbbr);
+      const safeHomeScore = chip.homeScore !== null ? BrowserUtils.sanitize(chip.homeScore) : null;
+      const safeHomeShootout = chip.homeShootoutScore !== undefined ? BrowserUtils.sanitize(chip.homeShootoutScore) : undefined;
+
       card.innerHTML = `
         <div class="score-card-actions" style="position: absolute; top: 10px; right: 15px; display: flex; gap: 8px; z-index: 10;">
           <button class="score-action-btn btn-score-pin ${isPinned ? 'pinned' : ''}" title="${isPinned ? 'Unpin from tab bar' : 'Pin to tab bar'}">
@@ -2833,13 +3690,13 @@ class SportsService {
           ` : ''}
         </div>
         <div class="news-content" style="padding: 20px; align-items: center; justify-content: center; text-align: center;">
-          <div class="score-card-league" style="margin-bottom: 12px;">${chip.leagueEmoji} ${chip.leagueName}${chip.groupNote}</div>
+          <div class="score-card-league" style="margin-bottom: 12px;">${safeLeagueEmoji} ${safeLeagueName}${safeGroupNote}</div>
           <div class="score-card-matchup">
             <div class="score-card-team away ${awayWinner ? 'winner-team' : ''} ${awayLoser ? 'loser-team' : ''}">
-              <img class="score-card-team-logo" src="${chip.awayLogo || ''}" onerror="this.style.display='none'" loading="lazy">
-              <span class="score-card-team-name">${chip.awayAbbr}</span>
+              <img class="score-card-team-logo" src="${safeAwayLogo}" loading="lazy">
+              <span class="score-card-team-name">${safeAwayAbbr}</span>
               ${awayWinner ? '<span class="winner-crown">👑</span>' : ''}
-              ${chip.awayScore !== null ? `<span class="score-card-score-val ${isAwayGoal ? 'score-goal-anim' : ''}">${chip.awayScore}${chip.awayShootoutScore !== undefined ? `<span style="font-size: 0.6em; opacity: 0.8; margin-left: 3px;">(${chip.awayShootoutScore})</span>` : ''}</span>` : ''}
+              ${safeAwayScore !== null ? `<span class="score-card-score-val ${isAwayGoal ? 'score-goal-anim' : ''}">${safeAwayScore}${safeAwayShootout !== undefined ? `<span style="font-size: 0.6em; opacity: 0.8; margin-left: 3px;">(${safeAwayShootout})</span>` : ''}</span>` : ''}
             </div>
             
             <div class="score-card-divider" style="display: flex; flex-direction: column; align-items: center; min-width: 60px;">
@@ -2850,20 +3707,23 @@ class SportsService {
                   <span class="score-halftime-badge" style="background: #e65100; color: #fff; padding: 2px 8px; border-radius: 10px; font-weight: bold; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; display: inline-flex; align-items: center; gap: 4px; box-shadow: 0 2px 4px rgba(230,81,0,0.2);">⏸️ HT</span>
                 ` : `
                   ${chip.isLive ? `<span class="status-live-dot" style="display: inline-block; margin-right: 4px;"></span>` : ''}
-                  ${chip.isLive ? chip.clock : chip.isOver ? 'FT' : chip.clock}
+                  ${chip.isLive ? safeClock : chip.isOver ? 'FT' : safeClock}
                 `}
               </div>
             </div>
 
             <div class="score-card-team home ${homeWinner ? 'winner-team' : ''} ${homeLoser ? 'loser-team' : ''}">
               ${homeWinner ? '<span class="winner-crown">👑</span>' : ''}
-              <img class="score-card-team-logo" src="${chip.homeLogo || ''}" onerror="this.style.display='none'" loading="lazy">
-              <span class="score-card-team-name">${chip.homeAbbr}</span>
-              ${chip.homeScore !== null ? `<span class="score-card-score-val ${isHomeGoal ? 'score-goal-anim' : ''}">${chip.homeScore}${chip.homeShootoutScore !== undefined ? `<span style="font-size: 0.6em; opacity: 0.8; margin-left: 3px;">(${chip.homeShootoutScore})</span>` : ''}</span>` : ''}
+              <img class="score-card-team-logo" src="${safeHomeLogo}" loading="lazy">
+              <span class="score-card-team-name">${safeHomeAbbr}</span>
+              ${safeHomeScore !== null ? `<span class="score-card-score-val ${isHomeGoal ? 'score-goal-anim' : ''}">${safeHomeScore}${safeHomeShootout !== undefined ? `<span style="font-size: 0.6em; opacity: 0.8; margin-left: 3px;">(${safeHomeShootout})</span>` : ''}</span>` : ''}
             </div>
           </div>
         </div>
       `;
+      card.querySelectorAll('.score-card-team-logo').forEach(img => {
+        img.addEventListener('error', () => { img.style.display = 'none'; });
+      });
       if (!card.parentNode) {
         container.insertBefore(card, container.firstChild);
       }
@@ -2939,7 +3799,7 @@ class SportsService {
           if (badge) {
             badge.outerHTML = `
               ${chip.isLive ? `<span class="status-live-dot" style="display: inline-block; margin-right: 4px;"></span>` : ''}
-              ${chip.isLive ? chip.clock : chip.isOver ? 'FT' : chip.clock}
+              ${chip.isLive ? safeClock : chip.isOver ? 'FT' : safeClock}
             `;
           }
         }, 5000);
@@ -2973,15 +3833,21 @@ class SportsService {
       const awayScStr = chip.awayScore !== null ? `${chip.awayScore}${chip.awayShootoutScore !== undefined ? `(${chip.awayShootoutScore})` : ''}` : '';
       const homeScStr = chip.homeScore !== null ? `${chip.homeScore}${chip.homeShootoutScore !== undefined ? `(${chip.homeShootoutScore})` : ''}` : '';
       const scoreStr = isGoal ? '⚽ GOAL!' : `${chip.awayAbbr} ${awayScStr} - ${homeScStr} ${chip.homeAbbr}${isHT ? ' (HT)' : ''}`;
+      const safeAwayLogo = BrowserUtils.sanitize(BrowserUtils.sanitizeHttpUrl(chip.awayLogo, ''));
+      const safeHomeLogo = BrowserUtils.sanitize(BrowserUtils.sanitizeHttpUrl(chip.homeLogo, ''));
+      const safeScoreStr = BrowserUtils.sanitize(scoreStr);
 
       pill.innerHTML = `
         <div class="pill-content">
-          ${isGoal ? '' : `<img src="${chip.awayLogo}" onerror="this.style.display='none'">`}
-          <span>${scoreStr}</span>
-          ${isGoal ? '' : `<img src="${chip.homeLogo}" onerror="this.style.display='none'">`}
+          ${isGoal ? '' : `<img src="${safeAwayLogo}">`}
+          <span>${safeScoreStr}</span>
+          ${isGoal ? '' : `<img src="${safeHomeLogo}">`}
         </div>
         <div class="unpin-overlay">Click to Unpin</div>
       `;
+      pill.querySelectorAll('img').forEach(img => {
+        img.addEventListener('error', () => { img.style.display = 'none'; });
+      });
       pill.addEventListener('click', (e) => {
         e.stopPropagation();
         try {
@@ -2996,11 +3862,15 @@ class SportsService {
           pill.classList.remove('goal-active');
           const content = pill.querySelector('.pill-content');
           if (content) {
+            const finalScoreStr = BrowserUtils.sanitize(`${chip.awayAbbr} ${awayScStr} - ${homeScStr} ${chip.homeAbbr}`);
             content.innerHTML = `
-              <img src="${chip.awayLogo}" onerror="this.style.display='none'">
-              <span>${chip.awayAbbr} ${chip.awayScore !== null ? `${chip.awayScore}${chip.awayShootoutScore !== undefined ? `(${chip.awayShootoutScore})` : ''}` : ''} - ${chip.homeScore !== null ? `${chip.homeScore}${chip.homeShootoutScore !== undefined ? `(${chip.homeShootoutScore})` : ''}` : ''} ${chip.homeAbbr}</span>
-              <img src="${chip.homeLogo}" onerror="this.style.display='none'">
+              <img src="${safeAwayLogo}">
+              <span>${finalScoreStr}</span>
+              <img src="${safeHomeLogo}">
             `;
+            content.querySelectorAll('img').forEach(img => {
+              img.addEventListener('error', () => { img.style.display = 'none'; });
+            });
           }
         }, 5000);
       }
@@ -3024,9 +3894,15 @@ class SportsTeamPicker {
   constructor(settingsManager) {
     this.settingsManager = settingsManager;
     this.container = document.getElementById('sports-team-picker');
+    this._leaguesRendered = false;
     if (!this.container) return;
-    this._renderLeagues();
     this._bindFollowedTagsRender();
+  }
+
+  ensureRendered() {
+    if (this._leaguesRendered || !this.container) return;
+    this._leaguesRendered = true;
+    this._renderLeagues();
   }
 
   _renderLeagues() {
@@ -3050,15 +3926,16 @@ class SportsTeamPicker {
     // Render each sport group
     Object.entries(grouped).forEach(([sportId, leagues]) => {
       const meta = sportMeta[sportId] || { name: sportId.toUpperCase(), emoji: '🏅' };
+      const safeSportId = BrowserUtils.sanitize(sportId);
 
       const sportGroup = document.createElement('div');
       sportGroup.className = 'sport-group';
       sportGroup.innerHTML = `
-        <button class="sport-toggle" data-sport-id="${sportId}">
-          <span>${meta.emoji} ${meta.name}</span>
+        <button class="sport-toggle" data-sport-id="${safeSportId}">
+          <span>${BrowserUtils.sanitize(meta.emoji)} ${BrowserUtils.sanitize(meta.name)}</span>
           <svg class="sport-league-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>
         </button>
-        <div class="sport-leagues-container" id="leagues-${sportId}" style="display:none;"></div>
+        <div class="sport-leagues-container" id="leagues-${safeSportId}" style="display:none;"></div>
       `;
 
       const toggleBtn = sportGroup.querySelector('.sport-toggle');
@@ -3079,13 +3956,15 @@ class SportsTeamPicker {
       leagues.forEach(league => {
         const leagueGroup = document.createElement('div');
         leagueGroup.className = 'sport-league-group';
-        const placeholderName = SportsService.getLeagueName(league.slug);
+        const placeholderName = BrowserUtils.sanitize(SportsService.getLeagueName(league.slug));
+        const safeSlug = BrowserUtils.sanitize(league.slug);
+        const safeSport = BrowserUtils.sanitize(league.sport);
         leagueGroup.innerHTML = `
-          <button class="sport-league-toggle" data-slug="${league.slug}" data-sport="${league.sport}">
-            <span class="sport-league-label">${league.emoji} <span class="league-name-text">${placeholderName}</span></span>
+          <button class="sport-league-toggle" data-slug="${safeSlug}" data-sport="${safeSport}">
+            <span class="sport-league-label">${BrowserUtils.sanitize(league.emoji)} <span class="league-name-text">${placeholderName}</span></span>
             <svg class="sport-league-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>
           </button>
-          <div class="sport-league-teams" id="teams-${league.slug}" style="display:none;"></div>
+          <div class="sport-league-teams" id="teams-${safeSlug}" style="display:none;"></div>
         `;
         leagueGroup.querySelector('.sport-league-toggle').addEventListener('click', () => {
           this._toggleLeague(league);
@@ -3127,15 +4006,8 @@ class SportsTeamPicker {
     chevron.style.transform = 'rotate(180deg)';
     teamsDiv.innerHTML = '<p class="sport-loading">Loading teams...</p>';
 
-    const https = window.require('https');
-    const url = `https://site.api.espn.com/apis/site/v2/sports/${league.sport}/${league.slug}/teams`;
-    const data = await new Promise(resolve => {
-      https.get(url, { headers: { 'User-Agent': 'LeefBrowser/1.0', Accept: 'application/json' } }, res => {
-        const chunks = [];
-        res.on('data', c => chunks.push(c));
-        res.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString())); } catch { resolve(null); } });
-      }).on('error', () => resolve(null));
-    });
+    const url = `https://site.api.espn.com/apis/site/v2/sports/${encodeURIComponent(league.sport)}/${encodeURIComponent(league.slug)}/teams`;
+    const data = await LeagueMetaCache.fetchESPNJson(url);
 
     if (!data) { teamsDiv.innerHTML = '<p class="sport-loading">Failed to load teams.</p>'; return; }
 
@@ -3164,12 +4036,17 @@ class SportsTeamPicker {
           const isChecked = followed.some(f => f.teamId === team.id && f.leagueSlug === league.slug);
           const row = document.createElement('label');
           row.className = 'sport-team-row' + (isChecked ? ' checked' : '');
-          const logoUrl = team.logos?.[0]?.href || '';
+          const logoUrl = BrowserUtils.sanitize(BrowserUtils.sanitizeHttpUrl(team.logos?.[0]?.href || '', ''));
+          const safeDisplayName = BrowserUtils.sanitize(team.displayName);
           row.innerHTML = `
-            <img class="sport-team-logo" src="${logoUrl}" loading="lazy" onerror="this.style.display='none'">
-            <span>${team.displayName}</span>
+            <img class="sport-team-logo" src="${logoUrl}" loading="lazy">
+            <span>${safeDisplayName}</span>
             <input type="checkbox" class="sport-team-check" ${isChecked ? 'checked' : ''} style="margin-left:auto;">
           `;
+          const logoImg = row.querySelector('.sport-team-logo');
+          if (logoImg) {
+            logoImg.addEventListener('error', () => { logoImg.style.display = 'none'; });
+          }
           row.querySelector('input').addEventListener('change', e => {
             const current = this.settingsManager.currentSettings.followedTeams || [];
             if (e.target.checked) {
@@ -3520,7 +4397,7 @@ class SmartNewsUI {
       tag.className = 'news-filter-tag';
       tag.title = feed.url;
       let host = '';
-      try { host = new URL(feed.url).hostname; } catch {}
+      try { host = new URL(feed.url).hostname; } catch { }
       tag.innerHTML = `<span>${BrowserUtils.sanitize(feed.name)}</span> <span class="tag-league-hint">${BrowserUtils.sanitize(host)}</span>`;
 
       const removeBtn = document.createElement('button');
@@ -3539,12 +4416,28 @@ class SmartNewsUI {
 
   renderSmartTopics() {
     if (!this.smartTopicsContainer) return;
+    if (window.newsSvc && typeof window.newsSvc.pruneStaleTopics === 'function') {
+      window.newsSvc.pruneStaleTopics(false);
+    }
     const model = window.newsSvc?.smartModel || { topics: {} };
     const topics = model.topics || {};
     this.smartTopicsContainer.innerHTML = '';
 
     const toggleBtn = document.getElementById('btn-toggle-smart-topics');
-    const activeEntries = Object.entries(topics).filter(([_, weight]) => weight !== 0);
+    const now = Date.now();
+    const activeEntries = [];
+
+    for (const [key, entry] of Object.entries(topics)) {
+      const eff = window.newsSvc && typeof window.newsSvc.getEffectiveTopicWeight === 'function'
+        ? window.newsSvc.getEffectiveTopicWeight(entry, now)
+        : (typeof entry === 'number' ? entry : (entry?.weight || 0));
+      if (Math.abs(eff) >= NEWS_MIN_ACTIVE_WEIGHT) {
+        const display = (entry && typeof entry === 'object' && entry.display)
+          ? entry.display
+          : key.split(/\s+/).map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+        activeEntries.push({ key, display, effectiveWeight: eff });
+      }
+    }
 
     if (activeEntries.length === 0) {
       if (toggleBtn) toggleBtn.style.display = 'none';
@@ -3553,8 +4446,8 @@ class SmartNewsUI {
       return;
     }
 
-    // Sort by absolute score descending
-    activeEntries.sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
+    // Sort by absolute effective score descending
+    activeEntries.sort((a, b) => Math.abs(b.effectiveWeight) - Math.abs(a.effectiveWeight));
 
     const INITIAL_LIMIT = 8;
     const needsToggle = activeEntries.length > INITIAL_LIMIT;
@@ -3574,18 +4467,20 @@ class SmartNewsUI {
       ? activeEntries.slice(0, INITIAL_LIMIT)
       : activeEntries;
 
-    visibleEntries.forEach(([topic, weight]) => {
+    visibleEntries.forEach(({ key, display, effectiveWeight }) => {
       const tag = document.createElement('span');
-      const isPositive = weight > 0;
+      const isPositive = effectiveWeight > 0;
+      const rounded = Math.round(effectiveWeight * 10) / 10;
+      const formattedWeight = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
       tag.className = `news-filter-tag ${isPositive ? 'smart-tag-pos' : 'smart-tag-neg'}`;
-      tag.textContent = `${topic} (${isPositive ? '+' : ''}${weight}) `;
+      tag.textContent = `${display} (${isPositive ? '+' : ''}${formattedWeight}) `;
 
       const removeBtn = document.createElement('button');
       removeBtn.className = 'tag-remove';
       removeBtn.title = 'Reset Topic';
       removeBtn.textContent = '✕';
       removeBtn.addEventListener('click', () => {
-        delete topics[topic];
+        delete topics[key];
         window.newsSvc?.saveSmartModel();
         this.renderSmartTopics();
         if (window.newsSvc) window.newsSvc.refresh();
@@ -3825,7 +4720,7 @@ function getInjectSkeletonJS() {
 
 async function fetchWordDefinition(word) {
   const cleanWord = word.trim().toLowerCase();
-  
+
   // 1. Try Free Dictionary API with a 3.5s timeout
   try {
     const ctrl = new AbortController();
@@ -3853,7 +4748,11 @@ async function fetchWordDefinition(word) {
     if (wRes.ok) {
       const wData = await wRes.json();
       if (wData && wData.en && wData.en.length) {
-        const stripHtml = (html) => (html || '').replace(/<[^>]+>/g, '').trim();
+        const stripHtml = (html) => {
+          if (!html) return '';
+          const doc = new DOMParser().parseFromString(String(html), 'text/html');
+          return (doc.body && doc.body.textContent ? doc.body.textContent : '').trim();
+        };
         const meanings = wData.en.slice(0, 3).map(section => ({
           partOfSpeech: (section.partOfSpeech || '').toLowerCase(),
           definitions: (section.definitions || []).slice(0, 2).map(d => ({
@@ -3882,8 +4781,9 @@ async function fetchWordDefinition(word) {
 function getInjectSuccessJS(entry) {
   const phoneticText = entry.phonetic ||
     (entry.phonetics && entry.phonetics.find(p => p.text)?.text) || '';
-  const audioUrl = (entry.phonetics &&
-    entry.phonetics.find(p => p.audio && p.audio.startsWith('https'))?.audio) || '';
+  const rawAudioUrl = (entry.phonetics &&
+    entry.phonetics.find(p => p.audio && p.audio.startsWith('https://'))?.audio) || '';
+  const audioUrl = BrowserUtils.sanitizeHttpUrl(rawAudioUrl, '');
 
   const meaningsData = entry.meanings.slice(0, 3).map(m => ({
     pos: m.partOfSpeech,
@@ -3910,6 +4810,15 @@ function getInjectSuccessJS(entry) {
       if (window.__leefDictDocObserver) {
         window.__leefDictDocObserver.disconnect();
         delete window.__leefDictDocObserver;
+      }
+
+      function esc(s) {
+        return String(s || '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
       }
 
       function getCol() {
@@ -3940,10 +4849,10 @@ function getInjectSuccessJS(entry) {
 
         let meanHtml = '<div style="margin-top:10px;border-top:1px solid rgba(23,179,64,0.2);padding-top:10px;">';
         d.meanings.forEach(function(m) {
-          meanHtml += '<div class="ld-pos">' + m.pos + '</div><ol class="ld-def-ol">';
+          meanHtml += '<div class="ld-pos">' + esc(m.pos) + '</div><ol class="ld-def-ol">';
           m.defs.forEach(function(def) {
-            meanHtml += '<li class="ld-def-li"><div>' + def.def + '</div>';
-            if (def.example) meanHtml += '<div class="ld-example">' + def.example + '</div>';
+            meanHtml += '<li class="ld-def-li"><div>' + esc(def.def) + '</div>';
+            if (def.example) meanHtml += '<div class="ld-example">' + esc(def.example) + '</div>';
             meanHtml += '</li>';
           });
           meanHtml += '</ol>';
@@ -3957,8 +4866,8 @@ function getInjectSuccessJS(entry) {
         card.innerHTML =
           '<div id="leef-dict-badge">Leef Dictionary <span style="font-size: 0.52rem; font-weight: 800; background: rgba(255,255,255,0.22); color: #fff; padding: 1px 4px; border-radius: 4px; margin-left: 4px; vertical-align: middle; display: inline-block;">BETA</span></div>' +
           '<div style="display:flex;align-items:center;gap:12px;margin-bottom:8px;">' +
-            '<h2 id="leef-dict-word">' + d.word + '</h2>' +
-            '<div class="ld-phonetic">' + (d.phonetic ? '<span>' + d.phonetic + '</span>' : '') + audioBtn + '</div>' +
+            '<h2 id="leef-dict-word">' + esc(d.word) + '</h2>' +
+            '<div class="ld-phonetic">' + (d.phonetic ? '<span>' + esc(d.phonetic) + '</span>' : '') + audioBtn + '</div>' +
           '</div>' +
           meanHtml +
           '<button class="ld-footer" id="leef-dict-why" title="Why is this here?"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg></button>';
@@ -4082,6 +4991,17 @@ class TabManager {
     this.activeTabId = null;
     this.tabCounter = 0;
     this.lastTabOpen = { url: '', time: 0 };
+    this._offlineFilePath = '';
+    if (window.leefAPI && typeof window.leefAPI.getOfflinePath === 'function') {
+      try {
+        const offlinePathResult = window.leefAPI.getOfflinePath();
+        if (offlinePathResult && typeof offlinePathResult.then === 'function') {
+          offlinePathResult.then(p => { this._offlineFilePath = p || ''; }).catch(() => { });
+        } else if (typeof offlinePathResult === 'string') {
+          this._offlineFilePath = offlinePathResult;
+        }
+      } catch (e) { }
+    }
 
     // Create the global loading bar
     this.loadingBar = document.createElement('div');
@@ -4091,52 +5011,56 @@ class TabManager {
     this.bindGlobalEvents();
 
     // DRM Detection Listener — fires when DRM is allowed
-    window.require('electron').ipcRenderer.on('drm-detected', (event, data) => {
-      this.tabs.forEach(tab => {
-        if (tab.webviewEl) {
-          try {
-            if (tab.webviewEl.getWebContentsId() === data.webContentsId) {
-              tab.hasDRM = true;
-              if (tab.id === this.activeTabId) {
-                const drmIndicator = document.getElementById('drm-indicator');
-                if (drmIndicator) drmIndicator.style.display = 'flex';
+    if (window.leefAPI && window.leefAPI.ipc) {
+      window.leefAPI.ipc.on('drm-detected', (event, data) => {
+        this.tabs.forEach(tab => {
+          if (tab.webviewEl) {
+            try {
+              if (tab.webviewEl.getWebContentsId() === data.webContentsId) {
+                tab.hasDRM = true;
+                this.updateTabUI(tab);
+                if (tab.id === this.activeTabId) {
+                  const drmIndicator = document.getElementById('drm-indicator');
+                  if (drmIndicator) drmIndicator.style.display = 'flex';
+                  if (window.siteIdentityManager) window.siteIdentityManager.updateUI();
+                }
               }
-            }
-          } catch (e) { }
+            } catch (e) { }
+          }
+        });
+      });
+
+      // DRM Blocked Listener — fires when Block DRM lab flag is ON
+      window.leefAPI.ipc.on('drm-blocked', (event, data) => {
+        if (window.toastManager) {
+          window.toastManager.show(
+            '🔒 DRM Content Blocked',
+            'This site requires DRM (Widevine) to play content, but "Block DRM Content" is enabled in Leef Labs. Disable it to watch Netflix, Disney+, and similar services.',
+            10000
+          );
+          // Show the action buttons to let user jump to Labs
+          const toastAction = document.getElementById('leef-toast-action');
+          const primaryBtn = document.getElementById('btn-toast-primary');
+          const secondaryBtn = document.getElementById('btn-toast-secondary');
+          if (toastAction && primaryBtn && secondaryBtn) {
+            toastAction.style.display = 'flex';
+            primaryBtn.textContent = window.t ? window.t('Open Labs') : 'Open Labs';
+            secondaryBtn.textContent = window.t ? window.t('Dismiss') : 'Dismiss';
+            const openLabsHandler = () => {
+              if (window.tabManager) window.tabManager.createTab('flags');
+              window.toastManager.hide();
+              primaryBtn.removeEventListener('click', openLabsHandler);
+            };
+            const dismissHandler = () => {
+              window.toastManager.hide();
+              secondaryBtn.removeEventListener('click', dismissHandler);
+            };
+            primaryBtn.addEventListener('click', openLabsHandler);
+            secondaryBtn.addEventListener('click', dismissHandler);
+          }
         }
       });
-    });
-
-    // DRM Blocked Listener — fires when Block DRM lab flag is ON
-    window.require('electron').ipcRenderer.on('drm-blocked', (event, data) => {
-      if (window.toastManager) {
-        window.toastManager.show(
-          '🔒 DRM Content Blocked',
-          'This site requires DRM (Widevine) to play content, but "Block DRM Content" is enabled in Leef Labs. Disable it to watch Netflix, Disney+, and similar services.',
-          10000
-        );
-        // Show the action buttons to let user jump to Labs
-        const toastAction = document.getElementById('leef-toast-action');
-        const primaryBtn = document.getElementById('btn-toast-primary');
-        const secondaryBtn = document.getElementById('btn-toast-secondary');
-        if (toastAction && primaryBtn && secondaryBtn) {
-          toastAction.style.display = 'flex';
-          primaryBtn.textContent = window.t ? window.t('Open Labs') : 'Open Labs';
-          secondaryBtn.textContent = window.t ? window.t('Dismiss') : 'Dismiss';
-          const openLabsHandler = () => {
-            if (window.tabManager) window.tabManager.createTab('flags');
-            window.toastManager.hide();
-            primaryBtn.removeEventListener('click', openLabsHandler);
-          };
-          const dismissHandler = () => {
-            window.toastManager.hide();
-            secondaryBtn.removeEventListener('click', dismissHandler);
-          };
-          primaryBtn.addEventListener('click', openLabsHandler);
-          secondaryBtn.addEventListener('click', dismissHandler);
-        }
-      }
-    });
+    }
   }
 
   getActiveTab() {
@@ -4171,7 +5095,7 @@ class TabManager {
     const isInternal = ['home', 'settings', 'changelog', 'credits', 'flags', 'privacy', 'plugins'].includes(route);
 
     if (window.isCriticalMode && !isInternal) {
-      const isGithub = route.includes('github.com');
+      const isGithub = BrowserUtils.isGitHubUrl(route);
       if (!isGithub) {
         if (window.toastManager) window.toastManager.show('🔒 Navigation Locked', 'You are currently in Critical Mode. Please update Leef Browser to resume normal browsing.', 6000);
         return;
@@ -4273,6 +5197,16 @@ class TabManager {
     tabEl.appendChild(tabPinIcon);
     tabObj.pinIconEl = tabPinIcon;
 
+    // DRM Indicator Element
+    const tabDrmIcon = document.createElement('div');
+    tabDrmIcon.className = 'tab-drm-icon';
+    tabDrmIcon.title = 'DRM Protected Content';
+    tabDrmIcon.setAttribute('data-i18n-title', 'DRM Protected Content');
+    tabDrmIcon.innerHTML = '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"></path></svg>';
+    tabDrmIcon.style.display = 'none';
+    tabEl.appendChild(tabDrmIcon);
+    tabObj.drmIconEl = tabDrmIcon;
+
 
 
     // Initial Routing setup
@@ -4309,7 +5243,7 @@ class TabManager {
       e.stopPropagation();
       try {
         const lang = window.getLanguage ? window.getLanguage() : (window.settingsManager?.currentSettings?.language || 'en');
-        window.require('electron').ipcRenderer.send('show-tab-context-menu', {
+        window.leefAPI?.ipc?.send('show-tab-context-menu', {
           tabId: tabId,
           isPinned: tabObj.isPinned,
           isMuted: tabObj.isMuted,
@@ -4350,7 +5284,7 @@ class TabManager {
     // Resource Freezer Loop (Leef Limiter v0.5.0)
     if (!this._freezerInited) {
       this._freezerInited = true;
-      setInterval(() => {
+      setInterval(async () => {
         const limiter = this.settings.currentSettings;
         const labs = window.labsManager;
         const isEfficiencyOn = limiter.efficiencyMode;
@@ -4363,8 +5297,11 @@ class TabManager {
         let currentRssMb = 0;
         if (limiter.ramLimit > 0) {
           try {
-            // Electron process.memoryUsage() returns bytes
-            currentRssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
+            const mem = await window.leefAPI?.getMemoryUsage?.();
+            const rssBytes = typeof mem === 'number' ? mem : (mem && typeof mem.rss === 'number' ? mem.rss : 0);
+            if (rssBytes > 0) {
+              currentRssMb = Math.round(rssBytes / (1024 * 1024));
+            }
           } catch (e) { }
         }
 
@@ -4461,6 +5398,9 @@ class TabManager {
 
   mountWebview(tab) {
     if (tab.webviewEl) return; // this shit already exists
+    tab._bridgeToken = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+      ? crypto.randomUUID()
+      : (Math.random().toString(36).slice(2) + Date.now().toString(36));
     tab.webviewEl = document.createElement('webview');
     tab.webviewEl.id = 'webview-' + tab.id;
     tab.webviewEl.setAttribute('allowpopups', '');
@@ -4469,7 +5409,7 @@ class TabManager {
 
     // Background Tab Performance (v0.4.0)
     // Prevent throttling unless the user explicitly enabled the background limiter.
-    tab.webviewEl.setAttribute('webpreferences', 'contextIsolation=yes, sandbox=no, nodeIntegration=no, backgroundThrottling=no, plugins=yes');
+    tab.webviewEl.setAttribute('webpreferences', 'contextIsolation=yes, sandbox=yes, nodeIntegration=no, backgroundThrottling=no');
 
     UI.views.webviewsContainer.appendChild(tab.webviewEl);
 
@@ -4506,7 +5446,7 @@ class TabManager {
     tab.webviewEl.addEventListener('page-favicon-updated', (e) => {
       if (tab.isHibernated) return;
       if (e.favicons && e.favicons.length > 0) {
-        tab.faviconUrl = e.favicons[0];
+        tab.faviconUrl = BrowserUtils.sanitizeHttpUrl(e.favicons[0], null);
         this.updateTabUI(tab);
       }
     });
@@ -4574,18 +5514,23 @@ class TabManager {
     tab.webviewEl.addEventListener('plugin-crashed', handleCrash);
     tab.webviewEl.addEventListener('crashed', handleCrash);
 
-    // Catch the manual tab interceptor messages
+    // Catch the manual tab interceptor messages (authenticated with per-tab token)
     tab.webviewEl.addEventListener('console-message', (e) => {
       if (!e.message) return;
 
-      if (e.message.startsWith('LEEF_NEW_TAB:')) {
-        const url = e.message.replace('LEEF_NEW_TAB:', '');
-        this.createTab(url);
+      const newTabPrefix = `LEEF_NEW_TAB:${tab._bridgeToken}:`;
+      if (e.message.startsWith(newTabPrefix)) {
+        const rawUrl = e.message.substring(newTabPrefix.length);
+        const safeUrl = BrowserUtils.sanitizeHttpUrl(rawUrl, '');
+        if (safeUrl) {
+          this.createTab(safeUrl);
+        }
       }
 
-      if (e.message.startsWith('LEEF_WEBAUTHN_PROMPT:')) {
+      const webAuthnPrefix = `LEEF_WEBAUTHN_PROMPT:${tab._bridgeToken}:`;
+      if (e.message.startsWith(webAuthnPrefix)) {
         try {
-          const data = JSON.parse(e.message.substring('LEEF_WEBAUTHN_PROMPT:'.length));
+          const data = JSON.parse(e.message.substring(webAuthnPrefix.length));
           if (window.permissionManager) {
             window.permissionManager.requestWebAuthnConsent(tab, data);
           }
@@ -4741,12 +5686,12 @@ class TabManager {
       // Inject Global Plugin Styles and Scripts
       if (window.leefPluginGlobalCSS) {
         Object.values(window.leefPluginGlobalCSS).forEach(css => {
-          tab.webviewEl.insertCSS(css).catch(()=>{});
+          tab.webviewEl.insertCSS(css).catch(() => { });
         });
       }
       if (window.leefPluginGlobalJS) {
         Object.values(window.leefPluginGlobalJS).forEach(code => {
-          tab.webviewEl.executeJavaScript(code).catch(()=>{});
+          tab.webviewEl.executeJavaScript(code).catch(() => { });
         });
       }
       this.updateTabUI(tab);
@@ -4772,48 +5717,11 @@ class TabManager {
 
       if (window.labsManager && window.labsManager.isFlagEnabled('opendyslexic')) {
         const dysCSS = `
-          @import url('https://cdn.jsdelivr.net/npm/@fontsource/opendyslexic/index.css');
           * {
             font-family: 'OpenDyslexic', sans-serif !important;
           }
         `;
         tab.webviewEl.insertCSS(dysCSS).catch(() => { });
-      }
-
-      // Inject Twemoji to fix flag emojis on Windows (which lacks native country flag support)
-      if (process.platform === 'win32') {
-        const twemojiJS = `
-          (function() {
-            if (window.__leefTwemojiInjected) return;
-            window.__leefTwemojiInjected = true;
-
-            // Size flag images to match surrounding text
-            var style = document.createElement('style');
-            style.textContent = 'img.emoji { height: 1em; width: 1em; margin: 0 0.05em 0 0.1em; vertical-align: -0.1em; display: inline; }';
-            document.head.appendChild(style);
-
-            var s = document.createElement('script');
-            s.src = 'https://cdn.jsdelivr.net/npm/twemoji@14.0.2/dist/twemoji.min.js';
-            s.crossOrigin = 'anonymous';
-            s.onload = function() {
-              if (typeof twemoji !== 'undefined') {
-                twemoji.parse(document.body, {
-                  folder: 'svg',
-                  ext: '.svg',
-                  base: 'https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/',
-                  callback: function(icon, options) {
-                    // Only replace flag emojis (regional indicator pairs start with 1f1e_)
-                    var cp = parseInt(icon, 16);
-                    if (cp >= 0x1F1E6 && cp <= 0x1F1FF) return options.base + options.size + '/' + icon + options.ext;
-                    return false; // skip non-flags, let browser handle them
-                  }
-                });
-              }
-            };
-            document.head.appendChild(s);
-          })();
-        `;
-        tab.webviewEl.executeJavaScript(twemojiJS).catch(() => { });
       }
       const currentTabUrl = tab.url || '';
       const isGoogleSearch = currentTabUrl.includes('google.com/search') ||
@@ -4945,48 +5853,55 @@ class TabManager {
 
       // Build the injection payload conditionally
       const chunks = [];
+      const bridgeTokenJson = JSON.stringify(tab._bridgeToken);
 
       // WebAuthn / Windows Hello interceptor
       chunks.push(`
         (function() {
           if (!navigator.credentials) return;
           if (window.__leefWebAuthnHooked) return;
-          window.__leefWebAuthnHooked = true;
+          Object.defineProperty(window, '__leefWebAuthnHooked', { value: true, writable: false, configurable: false });
 
+          const BRIDGE_TOKEN = ${bridgeTokenJson};
+          const rawConsoleLog = console.log.bind(console);
           const originalCreate = navigator.credentials.create;
           const originalGet = navigator.credentials.get;
 
           let requestCounter = 0;
-          window.__leefWebAuthnRequests = new Map();
+          const pendingRequests = new Map();
 
           function promptUser(type, options) {
             return new Promise((resolve, reject) => {
               const id = ++requestCounter;
-              window.__leefWebAuthnRequests.set(id, { resolve, reject, type, options });
-              console.log('LEEF_WEBAUTHN_PROMPT:' + JSON.stringify({
+              pendingRequests.set(id, { resolve, reject, type, options });
+              rawConsoleLog('LEEF_WEBAUTHN_PROMPT:' + BRIDGE_TOKEN + ':' + JSON.stringify({
                 id: id,
-                type: type,
-                origin: window.location.origin,
-                host: window.location.host
+                type: type
               }));
             });
           }
 
-          window.__resolveLeefWebAuthn = function(id, allowed) {
-            const request = window.__leefWebAuthnRequests.get(id);
-            if (!request) return;
-            window.__leefWebAuthnRequests.delete(id);
+          Object.defineProperty(window, '__resolveLeefWebAuthn', {
+            value: function(token, id, allowed) {
+              if (token !== BRIDGE_TOKEN) return;
+              const request = pendingRequests.get(id);
+              if (!request) return;
+              pendingRequests.delete(id);
 
-            if (!allowed) {
-              request.reject(new DOMException("User denied permission to use Windows Hello / Platform Authenticator.", "NotAllowedError"));
-              return;
-            }
+              if (!allowed) {
+                request.reject(new DOMException("User denied permission to use Windows Hello / Platform Authenticator.", "NotAllowedError"));
+                return;
+              }
 
-            const origFn = request.type === 'create' ? originalCreate : originalGet;
-            origFn.call(navigator.credentials, request.options)
-              .then(res => request.resolve(res))
-              .catch(err => request.reject(err));
-          };
+              const origFn = request.type === 'create' ? originalCreate : originalGet;
+              origFn.call(navigator.credentials, request.options)
+                .then(res => request.resolve(res))
+                .catch(err => request.reject(err));
+            },
+            writable: false,
+            configurable: false,
+            enumerable: false
+          });
 
           navigator.credentials.create = function(options) {
             if (options && options.publicKey) {
@@ -5013,24 +5928,28 @@ class TabManager {
         })();
       `);
 
-      // 1. New-tab interceptor (always)
+      // 1. New-tab interceptor (always, authenticated with per-tab token and trusted user gesture)
       chunks.push(`
         (function() {
           if (window.__leefHooked) return;
-          window.__leefHooked = true;
+          Object.defineProperty(window, '__leefHooked', { value: true, writable: false, configurable: false });
+          const BRIDGE_TOKEN = ${bridgeTokenJson};
+          const rawConsoleLog = console.log.bind(console);
           document.addEventListener('click', (e) => {
-            const a = e.target.closest('a');
-            if (a && a.href && a.target === '_blank') {
+            if (!e.isTrusted) return;
+            const a = e.target && typeof e.target.closest === 'function' ? e.target.closest('a') : null;
+            if (a && a.href && a.target === '_blank' && /^https?:\\/\\//i.test(a.href)) {
               e.preventDefault(); e.stopPropagation();
-              console.log('LEEF_NEW_TAB:' + a.href);
+              rawConsoleLog('LEEF_NEW_TAB:' + BRIDGE_TOKEN + ':' + a.href);
             }
           }, true);
           document.addEventListener('auxclick', (e) => {
+            if (!e.isTrusted) return;
             if (e.button === 1) {
-              const a = e.target.closest('a');
-              if (a && a.href) {
+              const a = e.target && typeof e.target.closest === 'function' ? e.target.closest('a') : null;
+              if (a && a.href && /^https?:\\/\\//i.test(a.href)) {
                 e.preventDefault(); e.stopPropagation();
-                console.log('LEEF_NEW_TAB:' + a.href);
+                rawConsoleLog('LEEF_NEW_TAB:' + BRIDGE_TOKEN + ':' + a.href);
               }
             }
           }, true);
@@ -5236,7 +6155,7 @@ class TabManager {
         `);
       }
 
-      // 7. Labs: Timezone Spoof
+      // 7. Labs: Timezone Spoof (or tzdata 2026 permanent-offset alignment when spoof is off)
       if (labs && labs.isFlagEnabled('timezone_spoof')) {
         chunks.push(`
           (function() {
@@ -5247,6 +6166,42 @@ class TabManager {
               const o = orig.apply(this, arguments); o.timeZone = 'UTC'; return o;
             };
             Date.prototype.toString = function() { return this.toUTCString(); };
+          })();
+        `);
+      } else {
+        chunks.push(`
+          (function() {
+            if (window.__leefTz2026Patched) return;
+            window.__leefTz2026Patched = true;
+            const NativeDTF = Intl.DateTimeFormat;
+            function resolveTz(tz) {
+              if (!tz || typeof tz !== 'string') return tz;
+              const t = tz.trim();
+              const now = Date.now();
+              if ((t === 'America/Vancouver' || t === 'Canada/Pacific') && now >= 1772964000000) return 'America/Dawson_Creek';
+              if ((t === 'America/Edmonton' || t === 'America/Yellowknife' || t === 'Canada/Mountain' || t === 'America/Inuvik') && now >= 1772960400000) return 'America/Regina';
+              if ((t === 'America/Winnipeg' || t === 'America/Rainy_River' || t === 'Canada/Central') && now >= 1772956800000) return 'America/Coral_Harbour';
+              if ((t === 'America/Havana' || t === 'Cuba') && now >= 1772946000000 && now < 1825560000000) return 'America/Puerto_Rico';
+              if ((t === 'Africa/Casablanca' || t === 'Africa/El_Aaiun') && now >= 1789866000000) return 'UTC';
+              return t;
+            }
+            const PatchedDTF = function(locales, options) {
+              let reqTz = options && options.timeZone ? String(options.timeZone).trim() : null;
+              let effOpts = options;
+              if (reqTz) {
+                const mapped = resolveTz(reqTz);
+                if (mapped !== reqTz) effOpts = Object.assign({}, options, { timeZone: mapped });
+              }
+              const inst = new NativeDTF(locales, effOpts);
+              if (reqTz && effOpts !== options) {
+                const origRes = inst.resolvedOptions.bind(inst);
+                inst.resolvedOptions = function() { const r = origRes(); r.timeZone = reqTz; return r; };
+              }
+              return inst;
+            };
+            PatchedDTF.prototype = NativeDTF.prototype;
+            Object.setPrototypeOf(PatchedDTF, NativeDTF);
+            Intl.DateTimeFormat = PatchedDTF;
           })();
         `);
       }
@@ -5459,25 +6414,34 @@ class TabManager {
 
       // Only show offline page for main frame failures that aren't about-blank
       if (e.isMainFrame && e.validatedURL !== 'about:blank') {
-        const path = window.require('path');
-        const offlineFile = path.join(window.require('electron').remote ? window.require('electron').remote.app.getAppPath() : __dirname, 'offline.html');
-        const offlinePath = `file:///${offlineFile.replace(/\\/g, '/')}?url=${encodeURIComponent(e.validatedURL)}&code=${e.errorCode}&desc=${encodeURIComponent(e.errorDescription)}`;
-
-        // Defer the redirection slightly to let Chromium completely clean up the failed provisional load state in the event loop.
-        // Also load about:blank first to guarantee a clean slate and avoid same-document query navigation bugs.
-        try {
-          tab.webviewEl.loadURL('about:blank');
-        } catch (err) {
-          tab.webviewEl.src = 'about:blank';
-        }
-
-        setTimeout(() => {
-          try {
-            tab.webviewEl.loadURL(offlinePath);
-          } catch (err) {
-            tab.webviewEl.src = offlinePath;
+        const loadOfflinePage = async () => {
+          let offlineFile = this._offlineFilePath;
+          if (!offlineFile && window.leefAPI && typeof window.leefAPI.getOfflinePath === 'function') {
+            try {
+              offlineFile = await window.leefAPI.getOfflinePath();
+              this._offlineFilePath = offlineFile;
+            } catch (err) { }
           }
-        }, 50);
+          if (!offlineFile) return;
+          const offlinePath = `file:///${offlineFile.replace(/\\/g, '/')}?url=${encodeURIComponent(e.validatedURL)}&code=${e.errorCode}&desc=${encodeURIComponent(e.errorDescription)}`;
+
+          // Defer the redirection slightly to let Chromium completely clean up the failed provisional load state in the event loop.
+          // Also load about:blank first to guarantee a clean slate and avoid same-document query navigation bugs.
+          try {
+            tab.webviewEl.loadURL('about:blank');
+          } catch (err) {
+            tab.webviewEl.src = 'about:blank';
+          }
+
+          setTimeout(() => {
+            try {
+              tab.webviewEl.loadURL(offlinePath);
+            } catch (err) {
+              tab.webviewEl.src = offlinePath;
+            }
+          }, 50);
+        };
+        loadOfflinePage();
       }
     };
 
@@ -5491,7 +6455,7 @@ class TabManager {
         const params = e.params || {};
         params.webContentsId = tab.webviewEl.getWebContentsId();
         params.lang = window.getLanguage ? window.getLanguage() : (window.settingsManager?.currentSettings?.language || 'en');
-        window.require('electron').ipcRenderer.send('show-context-menu', params);
+        window.leefAPI?.ipc?.send('show-context-menu', params);
       } catch (err) { }
     });
 
@@ -5504,8 +6468,8 @@ class TabManager {
     tab.webviewEl.addEventListener('leave-html-full-screen', () => {
       document.body.classList.remove('video-fullscreen');
       try {
-        window.require('electron').ipcRenderer.send('exit-html-fullscreen');
-      } catch (err) {}
+        window.leefAPI?.ipc?.send('exit-html-fullscreen');
+      } catch (err) { }
     });
 
     // Close dropdowns when clicking on the webview (registers as focus)
@@ -5589,13 +6553,20 @@ class TabManager {
           // Strip -noai from the address bar for a seamless display
           let displayUrl = tab.url;
 
-          // Handle Offline Page URL Spoofing (v0.2.1)
+          // Handle Offline Page URL Spoofing (v0.2.1) — validate trusted offline.html path and HTTP(S) only
           if (displayUrl.startsWith('file://') && displayUrl.includes('offline.html')) {
             try {
               const urlObj = new URL(displayUrl);
-              const params = new URLSearchParams(urlObj.search);
-              const spoofUrl = params.get('url');
-              if (spoofUrl) displayUrl = spoofUrl;
+              const normalizedPathname = decodeURIComponent(urlObj.pathname).replace(/\\/g, '/');
+              const isTrustedOfflinePage = this._offlineFilePath
+                ? normalizedPathname.toLowerCase() === ('/' + this._offlineFilePath.replace(/\\/g, '/').replace(/^\/+/, '')).toLowerCase()
+                : normalizedPathname.endsWith('/offline.html');
+              if (isTrustedOfflinePage) {
+                const params = new URLSearchParams(urlObj.search);
+                const spoofUrl = params.get('url');
+                const safeSpoofUrl = BrowserUtils.sanitizeHttpUrl(spoofUrl, '');
+                displayUrl = safeSpoofUrl || '';
+              }
             } catch (e) { }
           }
 
@@ -5651,7 +6622,8 @@ class TabManager {
         if (tab.faviconUrl) {
           tab.faviconEl.classList.remove('is-emoji');
           tab.faviconEl.textContent = '';
-          tab.faviconEl.style.backgroundImage = `url(${tab.faviconUrl})`;
+          const safeFavicon = BrowserUtils.sanitizeHttpUrl(tab.faviconUrl, "");
+          tab.faviconEl.style.backgroundImage = safeFavicon ? ("url(\"" + safeFavicon + "\")") : "none";
           tab.faviconEl.style.backgroundSize = 'contain';
           tab.faviconEl.style.backgroundRepeat = 'no-repeat';
           tab.faviconEl.style.backgroundPosition = 'center';
@@ -5678,6 +6650,11 @@ class TabManager {
     if (tab.panicIconEl) {
       tab.panicIconEl.style.display = this.isPanicActive ? 'block' : 'none';
     }
+
+    // DRM Indicator
+    if (tab.drmIconEl) {
+      tab.drmIconEl.style.display = tab.hasDRM ? 'flex' : 'none';
+    }
   }
 
   switchTab(tabId, force = false) {
@@ -5693,7 +6670,7 @@ class TabManager {
     }
 
     if (window.isCriticalMode) {
-      const isGithub = tab.url && tab.url.includes('github.com');
+      const isGithub = BrowserUtils.isGitHubUrl(tab.url);
       if (!tab.isInternal && !isGithub) {
         if (window.toastManager) window.toastManager.show('🔒 Navigation Locked', 'This tab is locked in Critical Mode.', 3000);
         return;
@@ -5743,7 +6720,7 @@ class TabManager {
             if (finalFactor < 1.0) {
               const wcId = prevTab.webviewEl.getWebContentsId();
               if (wcId) {
-                window.require('electron').ipcRenderer.send('set-cpu-throttle', {
+                window.leefAPI?.ipc?.send('set-cpu-throttle', {
                   webContentsId: wcId,
                   factor: finalFactor
                 });
@@ -5762,7 +6739,7 @@ class TabManager {
       try {
         const wcId = tab.webviewEl.getWebContentsId();
         if (wcId) {
-          window.require('electron').ipcRenderer.send('set-cpu-throttle', {
+          window.leefAPI?.ipc?.send('set-cpu-throttle', {
             webContentsId: wcId,
             factor: 1.0 // Unthrottle active tab
           });
@@ -5812,6 +6789,12 @@ class TabManager {
     if (privacyView) privacyView.style.display = tab.url === 'privacy' ? 'flex' : 'none';
     const pluginsView = document.getElementById('plugins-view');
     if (pluginsView) pluginsView.style.display = tab.url === 'plugins' ? 'flex' : 'none';
+
+    if (tab.url === 'settings' && window.sportsTeamPicker) {
+      window.sportsTeamPicker.ensureRendered();
+    } else if (tab.url === 'plugins' && window.pluginManager) {
+      window.pluginManager.ensureDiscoverLoaded();
+    }
 
     if (tab.isInternal) {
       UI.views.webviewsContainer.classList.remove('active');
@@ -5882,7 +6865,7 @@ class TabManager {
 
       // Tell main process that we have closed tabs now
       try {
-        window.require('electron').ipcRenderer.send('update-closed-tabs-count', this.closedTabsStack.length);
+        window.leefAPI?.ipc?.send('update-closed-tabs-count', this.closedTabsStack.length);
       } catch (e) { }
     }
 
@@ -5956,7 +6939,7 @@ class TabManager {
     this.createTab(last.url);
 
     try {
-      window.require('electron').ipcRenderer.send('update-closed-tabs-count', this.closedTabsStack.length);
+      window.leefAPI?.ipc?.send('update-closed-tabs-count', this.closedTabsStack.length);
     } catch (e) { }
   }
 
@@ -6022,7 +7005,7 @@ class TabManager {
         e.stopPropagation();
         try {
           const lang = window.getLanguage ? window.getLanguage() : (window.settingsManager?.currentSettings?.language || 'en');
-          window.require('electron').ipcRenderer.send('show-tab-context-menu', { tabId: null, lang });
+          window.leefAPI?.ipc?.send('show-tab-context-menu', { tabId: null, lang });
         } catch (err) { }
       }
     });
@@ -6046,11 +7029,11 @@ class TabManager {
 
     // Handle Context Menu and Popup commands from Main Process
     try {
-      window.require('electron').ipcRenderer.on('open-new-tab', (event, url) => {
+      window.leefAPI?.ipc?.on('open-new-tab', (event, url) => {
         this.createTab(url);
       });
 
-      window.require('electron').ipcRenderer.on('context-menu-command', (event, data) => {
+      window.leefAPI?.ipc?.on('context-menu-command', (event, data) => {
         const tab = this.getActiveTab();
         if (!tab) return;
 
@@ -6088,7 +7071,7 @@ class TabManager {
         }
       });
 
-      window.require('electron').ipcRenderer.on('tab-command', (event, data) => {
+      window.leefAPI?.ipc?.on('tab-command', (event, data) => {
         if (data.command === 'new-tab') {
           this.createTab('home');
           return;
@@ -6125,7 +7108,7 @@ class TabManager {
         }
       });
 
-      window.require('electron').ipcRenderer.on('reopen-closed-tab', () => {
+      window.leefAPI?.ipc?.on('reopen-closed-tab', () => {
         this.reopenLastClosedTab();
       });
 
@@ -6140,7 +7123,7 @@ class TabManager {
       if (e.target.closest('.tabs-bar-container')) {
         e.preventDefault();
         const lang = window.getLanguage ? window.getLanguage() : (window.settingsManager?.currentSettings?.language || 'en');
-        window.require('electron').ipcRenderer.send('show-tab-context-menu', { tabId: null, lang });
+        window.leefAPI?.ipc?.send('show-tab-context-menu', { tabId: null, lang });
         return;
       }
 
@@ -6158,7 +7141,7 @@ class TabManager {
       };
 
       try {
-        window.require('electron').ipcRenderer.send('show-context-menu', params);
+        window.leefAPI?.ipc?.send('show-context-menu', params);
       } catch (err) { }
     });
 
@@ -6196,7 +7179,7 @@ class TabManager {
 
     // Adblock Tracking (Batched v0.5.0)
     try {
-      window.require('electron').ipcRenderer.on('adblock-items-blocked-batch', (event, data) => {
+      window.leefAPI?.ipc?.on('adblock-items-blocked-batch', (event, data) => {
         const tab = this.tabs.find(t => t.webviewEl && t.webviewEl.getWebContentsId() === data.tabId);
         if (tab) {
           const ads = data.ads || 0;
@@ -6231,11 +7214,17 @@ class TabManager {
     } catch (e) { }
 
     // Testing Shortcut: Ctrl+Shift+O to force-open the Offline Game (v0.2.1)
-    window.require('electron').ipcRenderer.on('trigger-offline-game', () => {
+    window.leefAPI?.ipc?.on('trigger-offline-game', async () => {
       const tab = this.getActiveTab();
       if (tab) {
-        const path = window.require('path');
-        const offlineFile = path.join(window.require('electron').remote ? window.require('electron').remote.app.getAppPath() : __dirname, 'offline.html');
+        let offlineFile = this._offlineFilePath;
+        if (!offlineFile && window.leefAPI && typeof window.leefAPI.getOfflinePath === 'function') {
+          try {
+            offlineFile = await window.leefAPI.getOfflinePath();
+            this._offlineFilePath = offlineFile;
+          } catch (err) { }
+        }
+        if (!offlineFile) return;
         const offlinePath = `file:///${offlineFile.replace(/\\/g, '/')}?url=${encodeURIComponent(tab.url || 'https://google.com')}`;
         if (!tab.webviewEl) this.mountWebview(tab);
         tab.isInternal = false;
@@ -6372,7 +7361,7 @@ class TabManager {
 
     window.toastManager.show("✨ Analyzing...", "Auditing linguistic indicators...", 1000);
     setTimeout(() => {
-      let summary = score >= 1 
+      let summary = score >= 1
         ? (window.t ? window.t("Found {count} linguistic markers.", { count: found.length }) : `Found ${found.length} linguistic markers.`)
         : (window.t ? window.t("No synthetic patterns found.") : "No synthetic patterns found.");
       window.toastManager.show(titleMsg, summary, 12000);
@@ -6492,11 +7481,7 @@ class ToastManager {
     this.el.querySelector('.leef-toast-title').textContent = translatedTitle;
     const msgEl = this.el.querySelector('.leef-toast-msg');
     if (msgEl) {
-      if (translatedMsg && translatedMsg.includes('<') && translatedMsg.includes('>')) {
-        msgEl.innerHTML = translatedMsg;
-      } else {
-        msgEl.textContent = translatedMsg;
-      }
+      msgEl.textContent = translatedMsg;
     }
 
     // Handle optional interactive action buttons
@@ -6559,7 +7544,7 @@ class DownloadManager {
     this.toolbarRing = document.getElementById('toolbar-dl-ring');
     this.toolbarSvg = document.querySelector('.dl-progress-ring');
     this.downloads = new Map();
-    this.ipc = window.require('electron').ipcRenderer;
+    this.ipc = window.leefAPI?.ipc;
     this.bindEvents();
     this.updateEmptyState();
   }
@@ -6611,7 +7596,7 @@ class DownloadManager {
       }
     });
 
-    window.require('electron').ipcRenderer.on('download-status', (event, data) => {
+    this.ipc?.on('download-status', (event, data) => {
       const id = String(data.id);
       if (data.status === 'started') {
         // Memory Optimization: Prune download history (v0.4.3)
@@ -6696,6 +7681,7 @@ class DownloadManager {
     const isPaused = dl.status === 'paused';
     const progress = dl.total > 0 ? Math.round((dl.received / dl.total) * 100) : 0;
     const displayName = BrowserUtils.sanitize(dl.name || 'Downloading...');
+    const safeId = BrowserUtils.sanitize(id);
 
     let statusText = isDone ? 'Finished' : (isCancelled ? 'Cancelled' : (isFailed ? 'Failed' : (isPaused ? 'Paused' : progress + '%')));
 
@@ -6716,7 +7702,7 @@ class DownloadManager {
       </div>
 
       <div class="download-progress-container" style="height: 6px; background: rgba(0,0,0,0.06); border-radius: 3px; overflow: hidden; margin-bottom: 8px; display: ${isDone || isFailed ? 'none' : 'block'}">
-        <div class="download-progress-bar" id="pb-${id}" style="width: ${progress}%; height: 100%; background: var(--primary-color); transition: width 0.3s; opacity: ${isPaused ? 0.5 : 1};"></div>
+        <div class="download-progress-bar" id="pb-${safeId}" style="width: ${progress}%; height: 100%; background: var(--primary-color); transition: width 0.3s; opacity: ${isPaused ? 0.5 : 1};"></div>
       </div>
       
       <div class="download-actions" style="display: ${isDone ? 'flex' : 'none'}; gap: 8px;">
@@ -6738,7 +7724,7 @@ class DownloadManager {
       const openBtn = itemEl.querySelector('.btn-open-folder');
       if (openBtn) {
         openBtn.onclick = () => {
-          this.ipc.send('show-item-in-folder', dl.path);
+          this.ipc?.send('show-item-in-folder', dl.path);
         };
       }
     }
@@ -6746,15 +7732,15 @@ class DownloadManager {
     if (!isDone && !isFailed) {
       const prBtn = itemEl.querySelector('.btn-pause-resume');
       const cancelBtn = itemEl.querySelector('.btn-cancel');
-      if (prBtn) prBtn.onclick = () => this.ipc.send(isPaused ? 'resume-download' : 'pause-download', id);
-      if (cancelBtn) cancelBtn.onclick = () => this.ipc.send('cancel-download', id);
+      if (prBtn) prBtn.onclick = () => this.ipc?.send(isPaused ? 'resume-download' : 'pause-download', id);
+      if (cancelBtn) cancelBtn.onclick = () => this.ipc?.send('cancel-download', id);
     }
 
     if (isFailed) {
       const retryBtn = itemEl.querySelector('.btn-retry');
       if (retryBtn) {
         retryBtn.onclick = () => {
-          this.ipc.send('retry-download', dl.url);
+          this.ipc?.send('retry-download', dl.url);
         }
       }
     }
@@ -6943,7 +7929,8 @@ class QuickSettingsManager {
           return;
         }
 
-        const gainValue = e.target.value;
+        const parsedGain = parseFloat(e.target.value);
+        const gainValue = Number.isFinite(parsedGain) ? Math.max(0, Math.min(3, parsedGain)) : 1;
         if (this.volumePercent) this.volumePercent.textContent = Math.round(gainValue * 100) + '%';
         activeTab.volumeBoost = gainValue;
 
@@ -6991,12 +7978,12 @@ class QuickSettingsManager {
         DropdownUtils.hide(this.dropdown);
         setTimeout(() => {
           if (window.toastManager) window.toastManager.show('📸 Screenshot', 'Capturing and copying to clipboard...', 2000);
-          window.require('electron').ipcRenderer.send('capture-page');
+          window.leefAPI?.ipc?.send('capture-page');
         }, 400);
       });
     }
 
-    window.require('electron').ipcRenderer.on('screenshot-captured', (event, data) => {
+    window.leefAPI?.ipc?.on('screenshot-captured', (event, data) => {
       if (data.success) {
         if (window.toastManager) window.toastManager.show('✅ Screenshot Copied', 'Copied to clipboard and saved to Downloads.', 5000);
       } else {
@@ -7017,7 +8004,7 @@ class QuickSettingsManager {
             settings: JSON.parse(localStorage.getItem('leef_settings') || '{}'),
             labs: JSON.parse(localStorage.getItem('leef_labs_flags') || '{}')
           };
-          window.require('electron').ipcRenderer.send('generate-bug-log', payload);
+          window.leefAPI?.ipc?.send('generate-bug-log', payload);
           if (window.toastManager) window.toastManager.show('⚙️ Generating...', 'Compiling system diagnostics. Please wait...', 3000);
         }
       });
@@ -7045,28 +8032,35 @@ class SiteIdentityManager {
     this.gpcStatusEl = document.getElementById('si-gpc-status');
     this.gpcTimerEl = document.getElementById('si-gpc-timer');
     this.gpcRowEl = document.getElementById('si-gpc-row');
+    this.drmRowEl = document.getElementById('si-drm-row');
     this.btnClearCookies = document.getElementById('btn-clear-site-cookies');
     this.gpcAlertEl = document.getElementById('gpc-alert-indicator');
     this.gpcBadgeDot = document.getElementById('gpc-badge-dot');
     this._gpcCache = new Map(); // domain -> { verified: bool, fetchedAt: ts }
 
     // Remote GPC Non-Compliant Gist Configuration (v0.6.1)
-    const storedBlacklistUrl = localStorage.getItem('leef_gpc_blacklist_url') || 'https://gist.githubusercontent.com/Zexerif/cff8fb4f9cebc0bec205b2b2a37f73dc/raw/gistfile1.txt';
-    this.gpcGistUrl = this.cleanGistRawUrl(storedBlacklistUrl);
+    const defaultBlacklistUrl = 'https://gist.githubusercontent.com/Zexerif/cff8fb4f9cebc0bec205b2b2a37f73dc/raw/gistfile1.txt';
+    const storedBlacklistUrl = localStorage.getItem('leef_gpc_blacklist_url') || defaultBlacklistUrl;
+    this.gpcGistUrl = this.cleanGistRawUrl(storedBlacklistUrl) || defaultBlacklistUrl;
     this.gpcBlacklist = this.loadGPCCache();
-    this.fetchGPCBlacklist();
 
     // Remote GPC Manually Approved Whitelist Gist Configuration (v0.6.3)
-    const storedManualUrl = localStorage.getItem('leef_gpc_manual_approved_url') || 'https://gist.githubusercontent.com/Zexerif/b45362241d75f03e84900719470bc961/raw/manualapproval';
-    this.gpcManualApprovedUrl = this.cleanGistRawUrl(storedManualUrl);
+    const defaultManualUrl = 'https://gist.githubusercontent.com/Zexerif/b45362241d75f03e84900719470bc961/raw/manualapproval';
+    const storedManualUrl = localStorage.getItem('leef_gpc_manual_approved_url') || defaultManualUrl;
+    this.gpcManualApprovedUrl = this.cleanGistRawUrl(storedManualUrl) || defaultManualUrl;
     this.gpcManualApproved = this.loadGPCManualCache();
-    this.fetchGPCManualApproved();
+
+    setTimeout(() => {
+      this.fetchGPCBlacklist();
+      this.fetchGPCManualApproved();
+    }, 3000);
 
     this.bindEvents();
   }
 
   cleanGistRawUrl(url) {
-    if (!url) return url;
+    if (!url || typeof url !== 'string') return '';
+    if (!url.startsWith('https://gist.githubusercontent.com/')) return '';
     // Strip GitHub raw commit SHA to always track the latest version dynamically
     return url.replace(/\/raw\/[a-f0-9]{40}\//i, '/raw/');
   }
@@ -7222,6 +8216,14 @@ class SiteIdentityManager {
   }
 
   bindEvents() {
+    const drmIndicator = document.getElementById('drm-indicator');
+    if (drmIndicator) {
+      drmIndicator.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (this.btnGlobe) this.btnGlobe.click();
+      });
+    }
+
     if (this.btnGlobe) {
       this.btnGlobe.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -7324,7 +8326,7 @@ class SiteIdentityManager {
 
         try {
           const url = new URL(tab.url);
-          window.require('electron').ipcRenderer.send('clear-site-data', url.hostname);
+          window.leefAPI?.ipc?.send('clear-site-data', url.hostname);
           if (window.toastManager) window.toastManager.show('🍪 Cookies Cleared', `Cleared cookies for ${url.hostname}.`, 3000);
           DropdownUtils.hide(this.dropdown);
         } catch (e) { }
@@ -7427,7 +8429,7 @@ class SiteIdentityManager {
     activeDomains.forEach(d => {
       const li = document.createElement('li');
       li.className = 'si-tracker-item';
-      li.innerHTML = `<span class="si-tracker-domain">${d.domain}</span><span class="si-tracker-blocked-badge">Blocked</span>`;
+      li.innerHTML = `<span class="si-tracker-domain">${BrowserUtils.sanitize(d.domain)}</span><span class="si-tracker-blocked-badge">Blocked</span>`;
       listEl.appendChild(li);
     });
   }
@@ -7455,6 +8457,7 @@ class SiteIdentityManager {
     if (isInternal) {
       if (this.domainEl) this.domainEl.textContent = 'Leef Browser';
       setStatus('Local Application Page', 'info');
+      if (this.drmRowEl) this.drmRowEl.style.display = tab.hasDRM ? 'flex' : 'none';
       if (this.adblockCountEl) this.adblockCountEl.textContent = '0';
       if (this.trackerCountEl) this.trackerCountEl.textContent = '0';
       this._updateGPCStatus(tab);
@@ -7470,6 +8473,11 @@ class SiteIdentityManager {
           setStatus(statusText, null); // default = green pill
         } else {
           setStatus('Connection is NOT secure', 'insecure');
+        }
+
+        // DRM Indicator
+        if (this.drmRowEl) {
+          this.drmRowEl.style.display = tab.hasDRM ? 'flex' : 'none';
         }
 
         // Adblock stats
@@ -7547,7 +8555,7 @@ class SiteIdentityManager {
 
       let matches = false;
       if (rule.endsWith('.*')) {
-        const brand = rule.slice(0, -2);
+        const brand = BrowserUtils.escapeRegExp(rule.slice(0, -2));
         const regex = new RegExp('(^|\\.)' + brand + '\\.[a-z]{2,}(\\.[a-z]{2})?$', 'i');
         matches = regex.test(domain);
       } else {
@@ -7581,7 +8589,7 @@ class SiteIdentityManager {
     // 1. Check for Known Non-Compliant Domains (dynamically fetched from remote Gist, supporting wildcard .* domains)
     const isNonCompliant = (this.gpcBlacklist || []).some(rule => {
       if (rule.endsWith('.*')) {
-        const brand = rule.slice(0, -2); // Extract e.g. "amazon" from "amazon.*"
+        const brand = BrowserUtils.escapeRegExp(rule.slice(0, -2)); // Extract e.g. "amazon" from "amazon.*"
         // Matches "brand.tld", "brand.co.uk", "subdomain.brand.tld"
         const regex = new RegExp('(^|\\.)' + brand + '\\.[a-z]{2,}(\\.[a-z]{2})?$', 'i');
         return regex.test(domain);
@@ -7603,7 +8611,7 @@ class SiteIdentityManager {
             <line x1="12" y1="8" x2="12" y2="12"></line>
             <line x1="12" y1="16" x2="12.01" y2="16"></line>
           </svg>
-          <span>${window.t ? window.t('No GPC Support') : 'No GPC Support'}</span>
+          <span>${BrowserUtils.sanitize(window.t ? window.t('No GPC Support') : 'No GPC Support')}</span>
         `;
         if (!tab.gpcAlertCollapsed) {
           this.gpcAlertEl.classList.remove('collapsed');
@@ -7674,7 +8682,7 @@ class SiteIdentityManager {
     if (tab.webviewEl) {
       tab.webviewEl.executeJavaScript(`
         (function() {
-          if (window.location.hostname !== '${domain}') return { error: 'wrong origin' };
+          if (window.location.hostname !== ${JSON.stringify(domain)}) return { error: 'wrong origin' };
           return fetch('/.well-known/gpc.json', { method: 'GET', cache: 'no-store' })
             .then(res => res.ok ? res.json() : null)
             .catch(() => null);
@@ -7761,6 +8769,7 @@ class SiteIdentityManager {
 
     let domain;
     try { domain = new URL(tab.url).hostname.toLowerCase(); } catch { return; }
+    const safeDomain = BrowserUtils.sanitize(domain);
 
     // Check if manually approved/verified (Gist-backed) (v0.6.3)
     let manualReason = tab.gpcManualReason || 0;
@@ -7779,7 +8788,7 @@ class SiteIdentityManager {
 
       let matches = false;
       if (rule.endsWith('.*')) {
-        const brand = rule.slice(0, -2);
+        const brand = BrowserUtils.escapeRegExp(rule.slice(0, -2));
         const regex = new RegExp('(^|\\.)' + brand + '\\.[a-z]{2,}(\\.[a-z]{2})?$', 'i');
         matches = regex.test(domain);
       } else {
@@ -7847,7 +8856,7 @@ class SiteIdentityManager {
       let caveatItems = activeCaveats.map(cNum => {
         const msg = getCaveatMessage(cNum);
         if (!msg) return '';
-        const translatedMsg = window.t ? window.t(msg) : msg;
+        const translatedMsg = BrowserUtils.sanitize(window.t ? window.t(msg) : msg);
         return `<div style="padding: 10px; background: rgba(255, 152, 0, 0.1); border-left: 4px solid #ff9800; color: #e65100; font-size: 0.88rem; line-height: 1.45; border-radius: 0 6px 6px 0;">
             <strong>Heads Up:</strong> ${translatedMsg}
           </div>`;
@@ -7865,7 +8874,7 @@ class SiteIdentityManager {
       detailEl.innerHTML = `
         <p style="margin-bottom: 12px;">
           <strong>What does "Manually Verified" mean?</strong><br>
-          This website (<code>${domain}</code>) has been manually checked and added to the Leef GPC trustlist. Even though it might not host a standard technical declaration (<code>/.well-known/gpc.json</code>), it is officially verified to respect privacy signals and user opt-out options.
+          This website (<code>${safeDomain}</code>) has been manually checked and added to the Leef GPC trustlist. Even though it might not host a standard technical declaration (<code>/.well-known/gpc.json</code>), it is officially verified to respect privacy signals and user opt-out options.
         </p>
         <p style="margin-bottom: 0;">
           ${reasonHtml}
@@ -7879,7 +8888,7 @@ class SiteIdentityManager {
     // Check if known non-compliant domain
     const isNonCompliant = (this.gpcBlacklist || []).some(rule => {
       if (rule.endsWith('.*')) {
-        const brand = rule.slice(0, -2);
+        const brand = BrowserUtils.escapeRegExp(rule.slice(0, -2));
         const regex = new RegExp('(^|\\.)' + brand + '\\.[a-z]{2,}(\\.[a-z]{2})?$', 'i');
         return regex.test(domain);
       }
@@ -7896,7 +8905,7 @@ class SiteIdentityManager {
       detailEl.innerHTML = `
         <p style="margin-bottom: 12px;">
           <strong>What does "No GPC Support" mean?</strong><br>
-          This website (<code>${domain}</code>) does not recognize or support the GPC signal, or has been manually identified as non-compliant. It is on a blacklist of sites that actively ignore browser privacy signals.
+          This website (<code>${safeDomain}</code>) does not recognize or support the GPC signal, or has been manually identified as non-compliant. It is on a blacklist of sites that actively ignore browser privacy signals.
         </p>
         <p style="margin-bottom: 0;">
           <strong>What may this site do?</strong><br>
@@ -8019,14 +9028,14 @@ class LabsManager {
       const el = document.getElementById(id);
       if (el) {
         el.checked = !!this.flags[key];
-        
+
         if (key === 'opendyslexic') {
           document.body.classList.toggle('opendyslexic-mode', !!this.flags[key]);
         }
-        
+
         el.addEventListener('change', (e) => {
           this.flags[key] = e.target.checked;
-          
+
           if (key === 'opendyslexic') {
             document.body.classList.toggle('opendyslexic-mode', e.target.checked);
             // Re-inject CSS dynamically without reloading webview
@@ -8035,10 +9044,9 @@ class LabsManager {
                 if (tab.webviewEl) {
                   if (e.target.checked) {
                     const dysCSS = `
-                      @import url('https://cdn.jsdelivr.net/npm/@fontsource/opendyslexic/index.css');
                       * { font-family: 'OpenDyslexic', sans-serif !important; }
                     `;
-                    tab.webviewEl.insertCSS(dysCSS).catch(() => {});
+                    tab.webviewEl.insertCSS(dysCSS).catch(() => { });
                   } else {
                     // Quick reload to remove the injected CSS since there's no removeCSS in webview API easily accessible here
                     tab.webviewEl.reload();
@@ -8047,7 +9055,7 @@ class LabsManager {
               });
             }
           }
-          
+
           this.saveFlags();
           // Force apply settings so main process sees the change (e.g. for Stealth UA)
           if (window.settingsManager) window.settingsManager.saveSettings();
@@ -8119,7 +9127,7 @@ class LabsManager {
 
     if (modal && summaryEl && tableBody && iconEl) {
       const confText = window.t ? window.t('Confidence: {level}', { level: confidence }) : `Confidence: ${confidence}`;
-      summaryEl.innerHTML = `<div id="audit-indicator-dot" style="width: 12px; height: 12px; border-radius: 50%; background: ${icon === '🚨' ? '#d32f2f' : (icon === '⚠️' ? '#ff9800' : '#17b340')};"></div> ${confText}`;
+      summaryEl.innerHTML = `<div id="audit-indicator-dot" style="width: 12px; height: 12px; border-radius: 50%; background: ${icon === '🚨' ? '#d32f2f' : (icon === '⚠️' ? '#ff9800' : '#17b340')};"></div> ${BrowserUtils.sanitize(confText)}`;
       iconEl.textContent = icon;
 
       tableBody.innerHTML = '';
@@ -8133,8 +9141,8 @@ class LabsManager {
         const catTranslated = window.t ? window.t(category) : category;
 
         row.innerHTML = `
-          <td style="padding: 12px; font-family: monospace; font-size: 0.85rem; color: #111;">"${m}"</td>
-          <td style="padding: 12px; font-size: 0.85rem; color: #666;">${catTranslated}</td>
+          <td style="padding: 12px; font-family: monospace; font-size: 0.85rem; color: #111;">"${BrowserUtils.sanitize(m)}"</td>
+          <td style="padding: 12px; font-size: 0.85rem; color: #666;">${BrowserUtils.sanitize(catTranslated)}</td>
         `;
         tableBody.appendChild(row);
       });
@@ -8173,11 +9181,16 @@ class HeroManager {
     let hours = now.getHours();
     let minutes = String(now.getMinutes()).padStart(2, '0');
 
-    // Timezone conversion if specified
-    if (settings && settings.timezone && settings.timezone !== 'auto') {
+    // Timezone conversion (explicit selection OR system timezone affected by tzdata 2026 permanent-offset rules)
+    const configuredTz = (settings && settings.timezone && settings.timezone !== 'auto')
+      ? settings.timezone
+      : TimezoneRules2026.getSystemTimeZone();
+    const effectiveTz = TimezoneRules2026.resolve(configuredTz, now.getTime());
+
+    if ((settings && settings.timezone && settings.timezone !== 'auto') || (effectiveTz && effectiveTz !== configuredTz)) {
       try {
         const parts = new Intl.DateTimeFormat('en-US', {
-          timeZone: settings.timezone,
+          timeZone: effectiveTz || settings.timezone,
           hour: 'numeric',
           minute: 'numeric',
           hourCycle: 'h23'
@@ -8185,7 +9198,7 @@ class HeroManager {
 
         const hPart = parts.find(p => p.type === 'hour');
         const mPart = parts.find(p => p.type === 'minute');
-        if (hPart) hours = parseInt(hPart.value, 10);
+        if (hPart) hours = parseInt(hPart.value, 10) % 24;
         if (mPart) minutes = mPart.value.padStart(2, '0');
       } catch (e) {
         // Fallback to local time if timezone string is invalid
@@ -8220,7 +9233,7 @@ class EmergencyAnnouncer {
   constructor() {
     this.announcementUrl = 'https://gist.githubusercontent.com/Zexerif/f2481fb446ae22d2e21cfc266a8d24c4/raw/gistfile1.txt';
     try {
-      this.appRepo = window.require('electron').ipcRenderer.sendSync('get-repo-slug') || 'git-QTech/leef';
+      this.appRepo = window.leefAPI?.ipc?.sendSync('get-repo-slug') || 'git-QTech/leef';
     } catch (e) {
       this.appRepo = 'git-QTech/leef';
     }
@@ -8228,7 +9241,7 @@ class EmergencyAnnouncer {
     setTimeout(() => this.check(), 5000);
 
     // Show warning when navigation is blocked in critical mode
-    window.require('electron').ipcRenderer.on('critical-mode-blocked-nav', () => {
+    window.leefAPI?.ipc?.on('critical-mode-blocked-nav', () => {
       if (window.toastManager) {
         window.toastManager.show('🔒 Navigation Locked', 'You are currently in Critical Mode. Please update Leef Browser to resume normal browsing.', 6000);
       }
@@ -8297,6 +9310,7 @@ class EmergencyAnnouncer {
 
   async check() {
     try {
+      if (!this.announcementUrl.startsWith('https://gist.githubusercontent.com/')) return;
       const cacheBuster = this.announcementUrl.includes('?') ? '&t=' : '?t=';
       const res = await fetch(this.announcementUrl + cacheBuster + Date.now(), { cache: 'no-store' });
       if (!res.ok) return;
@@ -8304,7 +9318,7 @@ class EmergencyAnnouncer {
 
       // Support both single object (legacy) and array of announcements
       const announcements = Array.isArray(data) ? data : [data];
-      const currentVersion = window.require('electron').ipcRenderer.sendSync('get-app-version') || '0.0.0';
+      const currentVersion = APP_VERSION || window.leefAPI?.ipc?.sendSync('get-app-version') || '0.0.0';
 
       for (const item of announcements) {
         if (!item.active) continue;
@@ -8347,12 +9361,12 @@ class EmergencyAnnouncer {
       const isCritical = data.buttons && data.buttons.some(b => b.action === 'exit');
       if (isCritical) {
         window.isCriticalMode = true;
-        window.require('electron').ipcRenderer.send('set-critical-mode', true);
+        window.leefAPI?.ipc?.send('set-critical-mode', true);
 
         // Force close all non-essential tabs immediately
         if (window.tabManager) {
           const tabsToClose = window.tabManager.tabs.filter(t => {
-            const isGithub = t.url && t.url.includes('github.com');
+            const isGithub = BrowserUtils.isGitHubUrl(t.url);
             return !t.isInternal && !isGithub;
           });
           tabsToClose.forEach(t => window.tabManager.closeTab(t.id));
@@ -8372,10 +9386,11 @@ class EmergencyAnnouncer {
           button.textContent = btn.text;
           button.onclick = () => {
             if (btn.action === 'url' && btn.value) {
-              if (window.tabManager) window.tabManager.createTab(btn.value);
+              const safeUrl = BrowserUtils.sanitizeHttpUrl(btn.value, '');
+              if (safeUrl && window.tabManager) window.tabManager.createTab(safeUrl);
               modal.style.display = 'none';
             } else if (btn.action === 'exit') {
-              window.require('electron').ipcRenderer.send('exit-app');
+              window.leefAPI?.ipc?.send('exit-app');
             } else if (btn.action === 'dismiss_24h') {
               if (isCritical) return;
               localStorage.setItem('leef_emergency_dismiss_until', Date.now() + 86400000);
@@ -8521,7 +9536,7 @@ class AddressBarManager {
     // 2. Fetch Live Autocomplete from Main Process (Bypass CORS)
     const requestId = ++this.currentFetchId;
     try {
-      const webSuggestions = await window.require('electron').ipcRenderer.invoke('fetch-autocomplete', val);
+      const webSuggestions = await window.leefAPI?.ipc?.invoke('fetch-autocomplete', val);
       if (this.currentFetchId === requestId && this.input.value.trim() === val) {
         const sliced = webSuggestions.slice(0, 6);
         this.lastWebSuggestions = sliced;
@@ -8650,8 +9665,8 @@ class AddressBarManager {
 
     bookmarkMatches.forEach(match => {
       let faviconUrl = '';
-      try { faviconUrl = 'https://www.google.com/s2/favicons?domain=' + new URL(match.url).hostname + '&sz=32'; } catch (e) { }
-      const icon = '<img class="suggestion-favicon" src="' + faviconUrl + '" onerror="this.style.display=\'none\'">';
+      try { faviconUrl = 'https://www.google.com/s2/favicons?domain=' + encodeURIComponent(new URL(match.url).hostname) + '&sz=32'; } catch (e) { }
+      const icon = '<img class="suggestion-favicon" src="' + BrowserUtils.sanitize(faviconUrl) + '">';
       itemData.push({ title: match.title, url: match.url, iconHtml: icon, isWeb: false, queryVal: null });
     });
 
@@ -8699,6 +9714,10 @@ class AddressBarManager {
 
       if (iconSlot && item._iconHtml !== data.iconHtml) {
         iconSlot.innerHTML = data.iconHtml;
+        const favImg = iconSlot.querySelector('img.suggestion-favicon');
+        if (favImg) {
+          favImg.addEventListener('error', () => { favImg.style.display = 'none'; });
+        }
         item._iconHtml = data.iconHtml;
       }
       if (titleEl && titleEl.textContent !== data.title) titleEl.textContent = data.title;
@@ -8796,22 +9815,26 @@ class PermissionManager {
   }
 
   bindEvents() {
-    const ipc = window.require('electron').ipcRenderer;
-    ipc.on('permission-request', (e, data) => {
-      this.currentReqId = data.id;
-      this.currentOrigin = data.origin;
-      this.currentPermission = data.permission;
+    const ipc = window.leefAPI?.ipc;
+    if (ipc) {
+      ipc.on('permission-request', (e, data) => {
+        this.currentWebAuthnReq = null;
+        this.currentWebAuthnTab = null;
+        this.currentReqId = data.id;
+        this.currentOrigin = data.origin;
+        this.currentPermission = data.permission;
 
-      this.originEl.textContent = data.origin;
-      this.typeEl.textContent = window.t ? window.t(data.permission) : data.permission;
-      this.promptOverlay.style.display = 'flex';
-      document.body.classList.add('modal-open');
+        this.originEl.textContent = data.origin;
+        this.typeEl.textContent = window.t ? window.t(data.permission) : data.permission;
+        this.promptOverlay.style.display = 'flex';
+        document.body.classList.add('modal-open');
 
-      // Hide dynamic address bar suggestions so they don't overlap the modal
-      if (window.addressBarManager) {
-        window.addressBarManager._hideSuggestions();
-      }
-    });
+        // Hide dynamic address bar suggestions so they don't overlap the modal
+        if (window.addressBarManager) {
+          window.addressBarManager._hideSuggestions();
+        }
+      });
+    }
 
     if (this.btnAllow) this.btnAllow.addEventListener('click', () => this.handleResponse(true));
     if (this.btnDeny) this.btnDeny.addEventListener('click', () => this.handleResponse(false));
@@ -8853,9 +9876,22 @@ class PermissionManager {
 
     if (this.currentWebAuthnReq !== null) {
       const tab = this.currentWebAuthnTab;
-      const reqId = this.currentWebAuthnReq.id;
-      if (tab && tab.webviewEl) {
-        tab.webviewEl.executeJavaScript(`if (typeof window.__resolveLeefWebAuthn === 'function') window.__resolveLeefWebAuthn(${reqId}, ${granted});`).catch(() => { });
+      const reqId = Number(this.currentWebAuthnReq.id);
+      const expectedOrigin = this.currentWebAuthnReq.origin;
+      const bridgeToken = (tab && typeof tab._bridgeToken === 'string') ? tab._bridgeToken : '';
+      let isGranted = Boolean(granted);
+      if (isGranted && tab && tab.webviewEl) {
+        try {
+          const currentUrl = (typeof tab.webviewEl.getURL === 'function' ? tab.webviewEl.getURL() : '') || tab.url || '';
+          if (new URL(currentUrl).origin !== expectedOrigin) {
+            isGranted = false;
+          }
+        } catch (e) {
+          isGranted = false;
+        }
+      }
+      if (tab && tab.webviewEl && Number.isSafeInteger(reqId) && bridgeToken) {
+        tab.webviewEl.executeJavaScript(`if (typeof window.__resolveLeefWebAuthn === 'function') window.__resolveLeefWebAuthn(${JSON.stringify(bridgeToken)}, ${reqId}, ${isGranted});`).catch(() => { });
       }
       this.currentWebAuthnReq = null;
       this.currentWebAuthnTab = null;
@@ -8863,26 +9899,41 @@ class PermissionManager {
     }
 
     if (this.currentReqId !== null) {
-      window.require('electron').ipcRenderer.send('permission-response', {
+      window.leefAPI?.ipc?.send('permission-response', {
         id: this.currentReqId,
-        granted
+        granted: Boolean(granted)
       });
-      this.updateSetting(this.currentOrigin, this.currentPermission, granted);
+      this.updateSetting(this.currentOrigin, this.currentPermission, Boolean(granted));
       this.currentReqId = null;
     }
   }
 
   requestWebAuthnConsent(tab, req) {
+    if (!req || !Number.isSafeInteger(req.id) || !tab || !tab.webviewEl) return;
+
+    let trustedOrigin = '';
+    let trustedHost = '';
+    try {
+      const rawUrl = (typeof tab.webviewEl.getURL === 'function' ? tab.webviewEl.getURL() : '') || tab.url || '';
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+      trustedOrigin = parsed.origin;
+      trustedHost = parsed.host;
+    } catch (e) {
+      return;
+    }
+
     if (window.addressBarManager) {
       window.addressBarManager._hideSuggestions();
     }
 
-    this.currentWebAuthnReq = req;
+    this.currentReqId = null;
+    this.currentWebAuthnReq = { id: req.id, origin: trustedOrigin, host: trustedHost };
     this.currentWebAuthnTab = tab;
-    this.currentOrigin = req.origin;
+    this.currentOrigin = trustedOrigin;
     this.currentPermission = "Windows Hello / Security Key";
 
-    this.originEl.textContent = req.host;
+    this.originEl.textContent = trustedHost;
     this.typeEl.textContent = window.t ? window.t("Windows Hello / Security Key") : "Windows Hello / Security Key";
     this.promptOverlay.style.display = 'flex';
     document.body.classList.add('modal-open');
@@ -8933,8 +9984,8 @@ class PermissionManager {
       const removeTitle = window.t ? window.t('Remove') : 'Remove';
       row.innerHTML = `
         <div style="flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-          <strong style="font-size: 0.9rem;">${origin}</strong>
-          <div style="font-size: 0.75rem; color: #666;">${checks.join(', ')}</div>
+          <strong style="font-size: 0.9rem;">${BrowserUtils.sanitize(origin)}</strong>
+          <div style="font-size: 0.75rem; color: #666;">${BrowserUtils.sanitize(checks.join(', '))}</div>
         </div>
         <button class="bookmark-delete" style="opacity: 1; font-size: 1.2rem; cursor: pointer; border: none; background: transparent; padding: 5px;" title="${BrowserUtils.sanitize(removeTitle)}">×</button>
       `;
@@ -9098,7 +10149,7 @@ class FindManager {
     this.btnNext.addEventListener('click', () => this.findNext());
     this.btnClose.addEventListener('click', () => this.hide());
 
-    window.require('electron').ipcRenderer.on('trigger-find-in-page', () => {
+    window.leefAPI?.ipc?.on('trigger-find-in-page', () => {
       this.show();
     });
 
@@ -9171,7 +10222,7 @@ class FindManager {
 }
 
 // --- BOOTSTRAP ---
-window.onload = async () => {
+const bootstrapApp = async () => {
   // Load translations first so SettingsManager has access to them
   await loadTranslations();
 
@@ -9340,9 +10391,6 @@ window.onload = async () => {
   window.smartNewsUI = new SmartNewsUI(settingsMgr);
   window.quickLinksUI = new QuickLinksUI(settingsMgr);
 
-  // Push loaded settings to main process immediately so rules are active on startup
-  settingsMgr.sendSettingsToMain();
-
   // Wire home page search bar
   const homeSearch = document.getElementById('home-search');
   if (homeSearch) {
@@ -9423,9 +10471,9 @@ window.onload = async () => {
 
   // Window controls and fullscreen state management across all platforms
   try {
-    const ipc = window.require('electron').ipcRenderer;
+    const ipc = window.leefAPI?.ipc;
 
-    if (process.platform === 'linux') {
+    if (window.leefAPI?.platform === 'linux' && ipc) {
       const btnMin = document.getElementById('btn-linux-minimize');
       const btnMax = document.getElementById('btn-linux-maximize');
       const btnClose = document.getElementById('btn-linux-close');
@@ -9443,44 +10491,46 @@ window.onload = async () => {
       if (window.tabManager && Array.isArray(window.tabManager.tabs)) {
         window.tabManager.tabs.forEach(tab => {
           if (tab.webviewEl) {
-            tab.webviewEl.executeJavaScript('if (document.fullscreenElement) document.exitFullscreen();').catch(() => {});
+            tab.webviewEl.executeJavaScript('if (document.fullscreenElement) document.exitFullscreen();').catch(() => { });
           }
         });
       }
     };
 
-    ipc.on('window-state-changed', (e, state) => {
-      if (state === 'maximized') {
-        document.body.classList.add('maximized');
-        document.body.classList.remove('fullscreen');
-        document.body.classList.remove('video-fullscreen');
-      } else if (state === 'fullscreen') {
-        document.body.classList.add('fullscreen');
-        document.body.classList.remove('maximized');
-      } else {
-        document.body.classList.remove('maximized');
-        cleanupFullscreen();
-      }
-    });
+    if (ipc) {
+      ipc.on('window-state-changed', (e, state) => {
+        if (state === 'maximized') {
+          document.body.classList.add('maximized');
+          document.body.classList.remove('fullscreen');
+          document.body.classList.remove('video-fullscreen');
+        } else if (state === 'fullscreen') {
+          document.body.classList.add('fullscreen');
+          document.body.classList.remove('maximized');
+        } else {
+          document.body.classList.remove('maximized');
+          cleanupFullscreen();
+        }
+      });
 
-    ipc.on('leave-fullscreen-force', () => {
-      cleanupFullscreen();
-    });
-
-    window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && document.body.classList.contains('video-fullscreen')) {
+      ipc.on('leave-fullscreen-force', () => {
         cleanupFullscreen();
-        try {
-          ipc.send('exit-html-fullscreen');
-        } catch (err) {}
-      }
-    });
+      });
+
+      window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && document.body.classList.contains('video-fullscreen')) {
+          cleanupFullscreen();
+          try {
+            ipc.send('exit-html-fullscreen');
+          } catch (err) { }
+        }
+      });
+    }
   } catch (e) {
     console.warn('IPC / Electron not available for window controls', e);
   }
 
   // Set up MutationObserver to shift webviews down when dropdown menus are open (Linux only)
-  if (process.platform === 'linux') {
+  if (window.leefAPI?.platform === 'linux') {
     try {
       const observer = new MutationObserver(() => {
         const qs = document.getElementById('quick-settings-dropdown');
@@ -9627,6 +10677,12 @@ window.onload = async () => {
   });
 };
 
+if (document.readyState === 'complete') {
+  queueMicrotask(bootstrapApp);
+} else {
+  window.addEventListener('DOMContentLoaded', bootstrapApp, { once: true });
+}
+
 class PluginManager {
   constructor() {
     this.plugins = JSON.parse(localStorage.getItem('leef_plugins') || '[]');
@@ -9639,14 +10695,14 @@ class PluginManager {
     this.dropdownList = document.getElementById('plugins-dropdown-list');
     this.btnManage = document.getElementById('btn-manage-plugins');
     this.loadedPlugins = {};
-    
+
     // Central Repository URL (Uses GitHub API to dynamically scan the plugins folder)
     this.repositoryUrl = 'https://api.github.com/repos/git-QTech/leef-plugins/contents/plugins';
-    
+
     if (this.btnInstall) {
       this.btnInstall.addEventListener('click', () => this.installPlugin(this.inputUrl.value));
     }
-    
+
     if (this.btnTopBar && this.dropdown) {
       this.btnTopBar.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -9679,20 +10735,28 @@ class PluginManager {
         if (window.tabManager) window.tabManager.createTab('plugins');
       });
     }
-    
+
+    this._discoverLoaded = false;
     this.setupTabs();
     this.renderInstalledPlugins();
     this.loadAllPlugins();
-    this.checkForUpdates();
-    this.loadDiscoverPlugins(true);
     this.updateTopBarVisibility();
-    
+    if (this.plugins.length > 0) {
+      setTimeout(() => this.checkForUpdates(), 5000);
+    }
+
     const sortSelect = document.getElementById('plugin-sort-select');
     if (sortSelect) {
       sortSelect.addEventListener('change', () => {
-         this.loadDiscoverPlugins(false);
+        this.loadDiscoverPlugins(false);
       });
     }
+  }
+
+  ensureDiscoverLoaded() {
+    if (this._discoverLoaded) return;
+    this._discoverLoaded = true;
+    this.loadDiscoverPlugins(true);
   }
 
   updateTopBarVisibility() {
@@ -9743,7 +10807,7 @@ class PluginManager {
     }
     return true;
   }
-  
+
   async fetchGitHubFile(url) {
     try {
       if (url.includes('raw.githubusercontent.com') || url.includes('github.com')) {
@@ -9761,7 +10825,7 @@ class PluginManager {
           const branch = isBlobOrTree ? parts[3] : parts[2];
           const pathIndex = isBlobOrTree ? 4 : 3;
           const filePath = parts.slice(pathIndex).join('/');
-          
+
           if (filePath) {
             const apiUrl = `https://api.github.com/repos/${owner}/${repo}/contents/${filePath}?ref=${branch}&t=${Date.now()}`;
             const res = await fetch(apiUrl, {
@@ -9788,8 +10852,9 @@ class PluginManager {
   }
 
   async loadDiscoverPlugins(forceFetch = true) {
+    this._discoverLoaded = true;
     if (!this.containerDiscover) return;
-    
+
     if (forceFetch || !this.discoverManifests) {
       this.containerDiscover.innerHTML = `<div style="padding: 20px; color: #888; grid-column: 1 / -1;">Loading plugins from repository...</div>`;
       try {
@@ -9801,14 +10866,14 @@ class PluginManager {
           </div>`;
           return;
         }
-        
+
         const repoContents = await res.json();
         const repoPlugins = repoContents
           .filter(item => item.type === 'dir')
           .map(item => ({
-            manifestUrl: `https://raw.githubusercontent.com/git-QTech/leef-plugins/main/plugins/${item.name}/manifest.json`
+            manifestUrl: `https://raw.githubusercontent.com/git-QTech/leef-plugins/main/plugins/${encodeURIComponent(item.name)}/manifest.json`
           }));
-          
+
         this.discoverManifests = [];
         for (const item of repoPlugins) {
           try {
@@ -9827,7 +10892,7 @@ class PluginManager {
         return;
       }
     }
-    
+
     const sortSelect = document.getElementById('plugin-sort-select');
     if (sortSelect && this.discoverManifests) {
       const sortValue = sortSelect.value;
@@ -9841,11 +10906,11 @@ class PluginManager {
     }
 
     this.containerDiscover.innerHTML = '';
-    
+
     for (const manifest of (this.discoverManifests || [])) {
       const isInstalled = this.plugins.some(p => p.id === manifest.id);
       const isCompatible = !manifest.min_leef_version || this.isVersionMatch(manifest.min_leef_version, window.APP_VERSION);
-      
+
       const card = document.createElement('div');
       card.className = 'flag-card';
       card.style.display = 'flex';
@@ -9854,25 +10919,25 @@ class PluginManager {
       card.style.justifyContent = 'space-between';
       card.style.padding = '15px';
       card.style.gap = '15px';
-      
+
       let actionButton = '';
       if (isInstalled) {
         actionButton = `<button class="settings-btn" disabled style="background: #555; width: 100%;">Installed</button>`;
       } else if (!isCompatible) {
         actionButton = `<button class="settings-btn" disabled style="background: #aa3333; width: 100%;">Requires Update</button>`;
       } else {
-        actionButton = `<button class="settings-btn btn-discover-install" data-url="${manifest.manifestUrl}" style="background: var(--primary-color); color: white; width: 100%;">Install</button>`;
+        actionButton = `<button class="settings-btn btn-discover-install" data-url="${BrowserUtils.sanitize(manifest.manifestUrl)}" style="background: var(--primary-color); color: white; width: 100%;">Install</button>`;
       }
-      
+
       card.innerHTML = `
         <div style="width: 100%;">
-          <h3 style="margin: 0 0 5px 0;">${manifest.name} <span class="beta-tag" style="background:#555;">v${manifest.version}</span></h3>
-          <p style="font-size: 0.8rem; color: #888; margin: 0 0 10px 0;">By ${manifest.author}</p>
-          <p style="margin: 0; font-size: 0.9rem;">${manifest.description}</p>
+          <h3 style="margin: 0 0 5px 0;">${BrowserUtils.sanitize(manifest.name)} <span class="beta-tag" style="background:#555;">v${BrowserUtils.sanitize(manifest.version)}</span></h3>
+          <p style="font-size: 0.8rem; color: #888; margin: 0 0 10px 0;">By ${BrowserUtils.sanitize(manifest.author)}</p>
+          <p style="margin: 0; font-size: 0.9rem;">${BrowserUtils.sanitize(manifest.description)}</p>
         </div>
         ${actionButton}
       `;
-      
+
       if (!isInstalled && isCompatible) {
         const btnInstall = card.querySelector('.btn-discover-install');
         btnInstall.addEventListener('click', async () => {
@@ -9883,10 +10948,10 @@ class PluginManager {
           btnInstall.style.background = '#555';
         });
       }
-      
+
       this.containerDiscover.appendChild(card);
     }
-    
+
     if (this.containerDiscover.children.length === 0) {
       this.containerDiscover.innerHTML = `<div style="padding: 20px; color: #888; grid-column: 1 / -1;">No plugins available.</div>`;
     }
@@ -9902,19 +10967,19 @@ class PluginManager {
           manifestUrl = `https://raw.githubusercontent.com/${parts[0]}/${parts[1]}/main/manifest.json`;
         }
       }
-      
+
       const manifestText = await this.fetchGitHubFile(manifestUrl);
       const manifest = JSON.parse(manifestText);
-      
+
       if (manifest.min_leef_version && !this.isVersionMatch(manifest.min_leef_version, window.APP_VERSION)) {
         throw new Error(`${manifest.name} requires a newer version of Leef Browser (>= ${manifest.min_leef_version}).`);
       }
-      
+
       const basePath = manifestUrl.replace('/manifest.json', '');
       const pluginJS = `${basePath}/${manifest.main || 'plugin.js'}`;
-      
+
       const jsCode = await this.fetchGitHubFile(pluginJS);
-      
+
       const existingPlugin = this.plugins.find(p => p.id === manifest.id);
       const settings = existingPlugin ? existingPlugin.settings : (manifest.config ? manifest.config.reduce((acc, curr) => ({ ...acc, [curr.id]: curr.default }), {}) : {});
 
@@ -9931,7 +10996,7 @@ class PluginManager {
         settings: settings,
         enabled: true
       };
-      
+
       this.plugins = this.plugins.filter(p => p.id !== plugin.id);
       this.plugins.push(plugin);
       this.savePlugins();
@@ -9953,32 +11018,32 @@ class PluginManager {
         const parts = plugin.url.split('github.com/')[1].split('/');
         if (parts.length >= 2) manifestUrl = `https://raw.githubusercontent.com/${parts[0]}/${parts[1]}/main/manifest.json`;
       }
-      
+
       const manifestText = await this.fetchGitHubFile(manifestUrl);
       const manifest = JSON.parse(manifestText);
-      
+
       if (manifest.version !== plugin.version) {
         if (manifest.min_leef_version && !this.isVersionMatch(manifest.min_leef_version, window.APP_VERSION)) {
           if (window.toastManager) window.toastManager.show(`Plugin Update Blocked`, `${plugin.name} v${manifest.version} requires a newer version of Leef Browser.`, 'error');
           return;
         }
-        
+
         plugin.version = manifest.version;
         plugin.name = manifest.name;
         plugin.description = manifest.description;
         const basePath = manifestUrl.replace('/manifest.json', '');
         plugin.jsUrl = `${basePath}/${manifest.main || 'plugin.js'}`;
-        
+
         plugin.configSchema = manifest.config || null;
         if (manifest.config) {
           if (!plugin.settings) plugin.settings = {};
           manifest.config.forEach(c => {
-             if (plugin.settings[c.id] === undefined) plugin.settings[c.id] = c.default;
+            if (plugin.settings[c.id] === undefined) plugin.settings[c.id] = c.default;
           });
         }
-        
+
         plugin.jsCode = await this.fetchGitHubFile(plugin.jsUrl);
-        
+
         this.savePlugins();
         this.renderInstalledPlugins();
         this.renderDropdown();
@@ -10006,7 +11071,7 @@ class PluginManager {
   renderInstalledPlugins() {
     if (!this.containerInstalled) return;
     this.containerInstalled.innerHTML = '';
-    
+
     if (this.plugins.length > 0) {
       const updateBar = document.createElement('div');
       updateBar.style.display = 'flex';
@@ -10014,7 +11079,7 @@ class PluginManager {
       updateBar.style.marginBottom = '15px';
       updateBar.innerHTML = `<button class="settings-btn" id="btn-update-all-plugins" style="width:auto; margin:0; font-size:0.85rem;" data-i18n="Check for Updates">Check for Updates</button>`;
       this.containerInstalled.appendChild(updateBar);
-      
+
       const btnUpdate = updateBar.querySelector('#btn-update-all-plugins');
       btnUpdate.addEventListener('click', () => {
         btnUpdate.textContent = window.t ? window.t('Checking...') : 'Checking...';
@@ -10029,17 +11094,17 @@ class PluginManager {
       card.className = 'flag-card';
       card.style.flexDirection = 'column';
       card.style.alignItems = 'stretch';
-      
+
       const hasConfig = p.configSchema && p.configSchema.length > 0;
       const hasOnSettings = this.loadedPlugins[p.id] && typeof this.loadedPlugins[p.id].onSettings === 'function';
       const showSettingsBtn = hasConfig || hasOnSettings;
-      
+
       card.innerHTML = `
         <div style="display: flex; justify-content: space-between; align-items: center; width: 100%;">
           <div class="flag-info" style="flex: 1;">
-            <h3>${p.name} <span class="beta-tag" style="background:#555;">v${p.version}</span></h3>
-            <p>${p.description}</p>
-            <p style="font-size: 0.8rem; color: #888;">By ${p.author}</p>
+            <h3>${BrowserUtils.sanitize(p.name)} <span class="beta-tag" style="background:#555;">v${BrowserUtils.sanitize(p.version)}</span></h3>
+            <p>${BrowserUtils.sanitize(p.description)}</p>
+            <p style="font-size: 0.8rem; color: #888;">By ${BrowserUtils.sanitize(p.author)}</p>
           </div>
           <div style="display: flex; gap: 8px; align-items: center;">
             ${showSettingsBtn ? `<button class="settings-btn btn-plugin-settings" style="width: auto; padding: 5px 10px; margin: 0; background: none; border: 1px solid #555;">⚙️</button>` : ''}
@@ -10049,10 +11114,10 @@ class PluginManager {
         </div>
         <div class="plugin-config-container" style="display: none; width: 100%; margin-top: 15px; padding-top: 15px; border-top: 1px solid rgba(0,0,0,0.1); flex-direction: column; gap: 10px;"></div>
       `;
-      
+
       const configContainer = card.querySelector('.plugin-config-container');
       const settingsBtn = card.querySelector('.btn-plugin-settings');
-      
+
       if (settingsBtn) {
         settingsBtn.addEventListener('click', () => {
           if (hasConfig) {
@@ -10065,7 +11130,7 @@ class PluginManager {
           }
         });
       }
-      
+
       const toggle = card.querySelector('.plugin-enable-toggle');
       toggle.addEventListener('change', (e) => {
         p.enabled = e.target.checked;
@@ -10073,7 +11138,7 @@ class PluginManager {
         if (p.enabled) this.loadPlugin(p);
         else this.unloadPlugin(p);
       });
-      
+
       const removeBtn = card.querySelector('.btn-remove-plugin');
       removeBtn.addEventListener('click', () => {
         this.unloadPlugin(p);
@@ -10082,11 +11147,11 @@ class PluginManager {
         this.updateTopBarVisibility();
         this.renderInstalledPlugins();
         this.renderDropdown();
-        
+
         // Re-render discover tab to update button states
         this.loadDiscoverPlugins();
       });
-      
+
       this.containerInstalled.appendChild(card);
     });
   }
@@ -10094,36 +11159,36 @@ class PluginManager {
   renderPluginConfig(plugin, container) {
     container.innerHTML = `<h4 style="margin: 0 0 10px 0; color: var(--primary-color);">Plugin Settings</h4>`;
     if (!plugin.settings) plugin.settings = {};
-    
+
     plugin.configSchema.forEach(c => {
       const row = document.createElement('div');
       row.style.display = 'flex';
       row.style.justifyContent = 'space-between';
       row.style.alignItems = 'center';
-      
+
       const label = document.createElement('label');
       label.textContent = c.label || c.id;
       label.style.fontSize = '0.9rem';
       label.style.color = 'var(--text-color)';
-      
+
       row.appendChild(label);
-      
+
       if (c.type === 'boolean') {
         const wrap = document.createElement('label');
         wrap.className = 'switch';
         wrap.style.margin = '0';
         wrap.style.transform = 'scale(0.8)';
-        
+
         const input = document.createElement('input');
         input.type = 'checkbox';
         input.checked = plugin.settings[c.id] !== undefined ? plugin.settings[c.id] : c.default;
-        
+
         input.addEventListener('change', (e) => {
           plugin.settings[c.id] = e.target.checked;
           this.savePlugins();
           if (plugin.enabled) { this.unloadPlugin(plugin); this.loadPlugin(plugin); }
         });
-        
+
         const slider = document.createElement('span');
         slider.className = 'slider';
         wrap.appendChild(input);
@@ -10139,7 +11204,7 @@ class PluginManager {
         input.style.background = 'var(--bg-primary)';
         input.style.color = 'var(--text-color)';
         input.style.width = '150px';
-        
+
         input.addEventListener('change', (e) => {
           plugin.settings[c.id] = c.type === 'number' ? parseFloat(e.target.value) : e.target.value;
           this.savePlugins();
@@ -10153,18 +11218,18 @@ class PluginManager {
         select.style.borderRadius = '4px';
         select.style.background = 'var(--bg-primary)';
         select.style.color = 'var(--text-color)';
-        
+
         c.options.forEach(opt => {
-           const optionEl = document.createElement('option');
-           const val = typeof opt === 'object' ? opt.value : opt;
-           const txt = typeof opt === 'object' ? opt.label : opt;
-           optionEl.value = val;
-           optionEl.textContent = txt;
-           select.appendChild(optionEl);
+          const optionEl = document.createElement('option');
+          const val = typeof opt === 'object' ? opt.value : opt;
+          const txt = typeof opt === 'object' ? opt.label : opt;
+          optionEl.value = val;
+          optionEl.textContent = txt;
+          select.appendChild(optionEl);
         });
-        
+
         select.value = plugin.settings[c.id] !== undefined ? plugin.settings[c.id] : c.default;
-        
+
         select.addEventListener('change', (e) => {
           plugin.settings[c.id] = e.target.value;
           this.savePlugins();
@@ -10172,7 +11237,7 @@ class PluginManager {
         });
         row.appendChild(select);
       }
-      
+
       container.appendChild(row);
     });
   }
@@ -10180,12 +11245,12 @@ class PluginManager {
   renderDropdown() {
     if (!this.dropdownList) return;
     this.dropdownList.innerHTML = '';
-    
+
     if (this.plugins.length === 0) {
       this.dropdownList.innerHTML = '<p style="opacity: 0.6; padding: 10px; font-size: 0.9rem;">No plugins installed.</p>';
       return;
     }
-    
+
     this.plugins.forEach(p => {
       const item = document.createElement('div');
       item.style.padding = '10px 15px';
@@ -10193,18 +11258,18 @@ class PluginManager {
       item.style.justifyContent = 'space-between';
       item.style.alignItems = 'center';
       item.style.borderBottom = '1px solid rgba(128,128,128,0.1)';
-      
+
       item.innerHTML = `
         <div style="display: flex; flex-direction: column;">
-          <span style="font-weight: 500; font-size: 0.95rem;">${p.name}</span>
-          <span style="font-size: 0.75rem; color: #888;">v${p.version}</span>
+          <span style="font-weight: 500; font-size: 0.95rem;">${BrowserUtils.sanitize(p.name)}</span>
+          <span style="font-size: 0.75rem; color: #888;">v${BrowserUtils.sanitize(p.version)}</span>
         </div>
         <div style="display: flex; gap: 8px; align-items: center;">
           ${this.loadedPlugins[p.id] && typeof this.loadedPlugins[p.id].onSettings === 'function' ? `<button class="btn-plugin-settings" style="background: none; border: none; cursor: pointer; padding: 4px; border-radius: 4px;" title="Settings">⚙️</button>` : ''}
           <label class="switch" style="transform: scale(0.8); margin: 0;"><input type="checkbox" ${p.enabled ? 'checked' : ''}><span class="slider"></span></label>
         </div>
       `;
-      
+
       const settingsBtn = item.querySelector('.btn-plugin-settings');
       if (settingsBtn) {
         settingsBtn.addEventListener('click', () => {
@@ -10213,7 +11278,7 @@ class PluginManager {
           if (instance && instance.onSettings) instance.onSettings();
         });
       }
-      
+
       const toggle = item.querySelector('input[type="checkbox"]');
       toggle.addEventListener('change', (e) => {
         p.enabled = e.target.checked;
@@ -10222,7 +11287,7 @@ class PluginManager {
         else this.unloadPlugin(p);
         this.renderInstalledPlugins();
       });
-      
+
       this.dropdownList.appendChild(item);
     });
   }
@@ -10231,28 +11296,28 @@ class PluginManager {
     if (!plugin.enabled) return;
     try {
       if (this.loadedPlugins[plugin.id]) return;
-      
+
       let code = plugin.jsCode;
       if (!code) {
         const res = await fetch(plugin.jsUrl);
         code = await res.text();
       }
-      
+
       const blob = new Blob([code], { type: 'application/javascript' });
       const moduleUrl = URL.createObjectURL(blob);
       const { default: PluginClass } = await import(moduleUrl);
       URL.revokeObjectURL(moduleUrl);
-      
+
       if (!window.leefPluginGlobalCSS) window.leefPluginGlobalCSS = {};
       if (!window.leefPluginGlobalJS) window.leefPluginGlobalJS = {};
-      
+
       const api = {
         addBrowserClass: (cls) => document.body.classList.add(cls),
         removeBrowserClass: (cls) => document.body.classList.remove(cls),
         injectCSS: (css) => {
           if (window.tabManager && window.tabManager.tabs) {
             window.tabManager.tabs.forEach(tab => {
-              if (tab.webviewEl) tab.webviewEl.insertCSS(css).catch(()=>{});
+              if (tab.webviewEl) tab.webviewEl.insertCSS(css).catch(() => { });
             });
           }
           window.leefPluginGlobalCSS[plugin.id] = css;
@@ -10268,7 +11333,7 @@ class PluginManager {
         executeJavaScript: (code) => {
           if (window.tabManager && window.tabManager.tabs) {
             window.tabManager.tabs.forEach(tab => {
-              if (tab.webviewEl) tab.webviewEl.executeJavaScript(code).catch(()=>{});
+              if (tab.webviewEl) tab.webviewEl.executeJavaScript(code).catch(() => { });
             });
           }
           window.leefPluginGlobalJS[plugin.id] = code;
@@ -10288,7 +11353,7 @@ class PluginManager {
         },
         settings: plugin.settings || {}
       };
-      
+
       const instance = new PluginClass(api);
       instance.onEnable();
       this.loadedPlugins[plugin.id] = instance;
@@ -10307,7 +11372,7 @@ class PluginManager {
       }
       delete this.loadedPlugins[plugin.id];
     }
-    
+
     // Force cleanup to ensure uninstall/disable is 100% effective
     let needsReload = false;
     if (window.leefPluginGlobalCSS && window.leefPluginGlobalCSS[plugin.id]) {
@@ -10318,7 +11383,7 @@ class PluginManager {
       delete window.leefPluginGlobalJS[plugin.id];
       needsReload = true;
     }
-    
+
     if (needsReload && window.tabManager && window.tabManager.tabs) {
       window.tabManager.tabs.forEach(tab => {
         if (tab.webviewEl) tab.webviewEl.reload();

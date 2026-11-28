@@ -14,7 +14,8 @@ import { fileURLToPath } from 'url';
 import fs from 'fs';
 import { ElectronBlocker } from '@ghostery/adblocker-electron';
 import fetch from 'cross-fetch';
-import { execSync } from 'child_process';
+import { exec, execSync, spawn } from 'child_process';
+import https from 'https';
 
 // Prevent EPIPE crashes when stdout/stderr streams are closed (e.g. GUI launchers on Linux)
 if (process.stdout) {
@@ -43,6 +44,44 @@ if (!gotTheLock) {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// ─── TZDATA 2026 PERMANENT-OFFSET ALIGNMENT ────────────────────────────────
+// Electron 41 bundles ICU tzdata from early 2026 (prior to tzdata 2026b–2026f),
+// before British Columbia, Alberta, Northwest Territories, Manitoba, NW Ontario,
+// Cuba, and Morocco/Western Sahara discontinued or altered their 2026 DST shifts.
+function resolveTzData2026Zone(tz, nowMs = Date.now()) {
+  if (!tz || typeof tz !== 'string') return tz;
+  const trimmed = tz.trim();
+  // British Columbia (tzdata 2026b): permanent UTC-07:00 after 2026-03-08
+  if ((trimmed === 'America/Vancouver' || trimmed === 'Canada/Pacific') && nowMs >= Date.UTC(2026, 2, 8, 10, 0, 0)) {
+    return 'America/Dawson_Creek';
+  }
+  // Alberta & Northwest Territories (tzdata 2026c / 2026d): permanent UTC-06:00 after 2026-03-08
+  if ((trimmed === 'America/Edmonton' || trimmed === 'America/Yellowknife' || trimmed === 'Canada/Mountain' || trimmed === 'America/Inuvik') && nowMs >= Date.UTC(2026, 2, 8, 9, 0, 0)) {
+    return 'America/Regina';
+  }
+  // Manitoba & Northwestern Ontario (tzdata 2026e / 2026f): permanent UTC-05:00 after 2026-03-08
+  if ((trimmed === 'America/Winnipeg' || trimmed === 'America/Rainy_River' || trimmed === 'Canada/Central') && nowMs >= Date.UTC(2026, 2, 8, 8, 0, 0)) {
+    return 'America/Coral_Harbour';
+  }
+  // Cuba (tzdata 2026f): cancelled 2026-11-01 fall-back, stays on UTC-04:00 until 2027-11-07
+  if ((trimmed === 'America/Havana' || trimmed === 'Cuba') && nowMs >= Date.UTC(2026, 2, 8, 5, 0, 0) && nowMs < Date.UTC(2027, 10, 7, 4, 0, 0)) {
+    return 'America/Puerto_Rico';
+  }
+  // Morocco & Western Sahara (tzdata 2026c): permanent UTC+00:00 from 2026-09-20
+  if ((trimmed === 'Africa/Casablanca' || trimmed === 'Africa/El_Aaiun') && nowMs >= Date.UTC(2026, 8, 20, 1, 0, 0)) {
+    return 'UTC';
+  }
+  return trimmed;
+}
+
+try {
+  const hostTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const alignedTz = resolveTzData2026Zone(hostTz);
+  if (alignedTz && alignedTz !== hostTz) {
+    process.env.TZ = alignedTz;
+  }
+} catch (e) { }
 
 // ─── WIDEVINE CDM AUTO-DETECTION ───────────────────────────────────────────
 // Must be set before app.whenReady() for the switch to take effect.
@@ -123,7 +162,7 @@ if (widevineCdm) {
 
 // Disable Chromium's window/tab occlusion tracking to prevent rendering freezes/blank screens when tabbing back in
 const disabledFeatures = [
-  'MacWebContentsOcclusion', 
+  'MacWebContentsOcclusion',
   'CalculateNativeWinOcclusion',
   // Disable Google AI / Optimization background model downloads
   'OptimizationGuideModelDownloading',
@@ -199,20 +238,211 @@ let globalSettings = {};
 let adblockerEnabled = false;
 let adblockerLoading = false;
 const activeDownloads = new Map();
+const knownDownloadedFiles = new Set();
 let closedTabsCount = 0;
 
+function isTrustedSender(event) {
+  return Boolean(mainWindow && !mainWindow.isDestroyed() && event && event.sender === mainWindow.webContents);
+}
+
+function isSafeHttpUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch (e) {
+    return false;
+  }
+}
+
+function isPrivateOrLocalHost(hostname) {
+  if (!hostname) return true;
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (h === 'localhost' || h === '0.0.0.0' || h === '::1' || h === '::' || h.endsWith('.localhost') || h.endsWith('.local')) {
+    return true;
+  }
+  if (h.startsWith('::ffff:')) {
+    return true;
+  }
+  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h) || /^0\./.test(h)) {
+    return true;
+  }
+  const m172 = h.match(/^172\.(\d+)\./);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) {
+    return true;
+  }
+  if (h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80:')) {
+    return true;
+  }
+  return false;
+}
+
+function isAllowedInCriticalMode(urlStr) {
+  try {
+    const url = new URL(urlStr);
+    const hostname = url.hostname.toLowerCase();
+    const protocol = url.protocol.toLowerCase();
+    if (protocol === 'about:' || protocol === 'file:' || protocol === 'data:' || protocol === 'blob:') {
+      return true;
+    }
+    if (protocol !== 'https:' && protocol !== 'http:') {
+      return false;
+    }
+    return hostname === 'github.com' ||
+      hostname.endsWith('.github.com') ||
+      hostname.endsWith('.githubusercontent.com') ||
+      hostname.endsWith('.githubassets.com') ||
+      hostname.endsWith('.github.io');
+  } catch (e) {
+    return false;
+  }
+}
 
 function safeSend(channel, ...args) {
-  BrowserWindow.getAllWindows().forEach(win => {
-    if (win && !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) {
-      win.webContents.send(channel, ...args);
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send(channel, ...args);
+  }
+}
+
+function extractHostnameFast(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return '';
+  const schemeIdx = rawUrl.indexOf('://');
+  if (schemeIdx > 0 && rawUrl.indexOf(':') === schemeIdx) {
+    const start = schemeIdx + 3;
+    let end = rawUrl.length;
+    const slashIdx = rawUrl.indexOf('/', start);
+    if (slashIdx !== -1 && slashIdx < end) end = slashIdx;
+    const queryIdx = rawUrl.indexOf('?', start);
+    if (queryIdx !== -1 && queryIdx < end) end = queryIdx;
+    const hashIdx = rawUrl.indexOf('#', start);
+    if (hashIdx !== -1 && hashIdx < end) end = hashIdx;
+    const hostPort = rawUrl.slice(start, end);
+    if (!hostPort.includes('@') && !hostPort.includes('[')) {
+      const colonIdx = hostPort.indexOf(':');
+      return (colonIdx !== -1 ? hostPort.slice(0, colonIdx) : hostPort).toLowerCase();
     }
+  }
+  try {
+    return new URL(rawUrl).hostname.toLowerCase();
+  } catch (e) {
+    return '';
+  }
+}
+
+function matchesDomainSet(host, domainSet) {
+  if (!host) return false;
+  let candidate = host;
+  while (candidate) {
+    if (domainSet.has(candidate)) return true;
+    const dotIdx = candidate.indexOf('.');
+    if (dotIdx === -1) break;
+    candidate = candidate.slice(dotIdx + 1);
+  }
+  return false;
+}
+
+function registerUnifiedBeforeRequest(sess) {
+  if (!sess) return;
+  sess.webRequest.onBeforeRequest(null);
+  sess.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, callback) => {
+    if (isCriticalMode || (globalSettings && globalSettings.criticalMode)) {
+      if (!isAllowedInCriticalMode(details.url)) {
+        console.warn('Leef Browser: Blocked in Critical Mode:', details.url);
+        return callback({ cancel: true });
+      }
+    }
+
+    const settings = globalSettings || {};
+    if (settings.adBlockerMode === 'basic' || settings.tracking === 'strict') {
+      const blockSet = settings.tracking === 'strict' ? AD_DOMAINS_STRICT_SET : AD_DOMAINS_STANDARD_SET;
+      const host = extractHostnameFast(details.url);
+      if (matchesDomainSet(host, blockSet)) {
+        return callback({ cancel: true });
+      }
+    }
+
+    if (adblockerEnabled && blocker && typeof blocker.onBeforeRequest === 'function') {
+      return blocker.onBeforeRequest(details, callback);
+    }
+
+    callback({ cancel: false });
   });
 }
 
+function setupPermissionHandler(sess, settings = globalSettings || {}) {
+  if (!sess) return;
+  sess.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    let origin = '';
+    let protocol = '';
+    try {
+      const parsed = new URL(details.requestingUrl);
+      origin = parsed.origin;
+      protocol = parsed.protocol;
+    } catch (e) { }
 
+    if (protocol !== 'https:' && protocol !== 'http:') {
+      return callback(false);
+    }
 
+    if (permission === 'notifications') {
+      const hostPerms = settings.sitePermissions && Object.prototype.hasOwnProperty.call(settings.sitePermissions, origin)
+        ? settings.sitePermissions[origin]
+        : undefined;
+      if (hostPerms && Object.prototype.hasOwnProperty.call(hostPerms, 'notifications') && hostPerms.notifications !== undefined) {
+        return callback(Boolean(hostPerms.notifications));
+      }
+      return callback(settings.allowNotifications === true);
+    }
 
+    if (permission === 'media' || permission === 'geolocation') {
+      const hostPerms = settings.sitePermissions && Object.prototype.hasOwnProperty.call(settings.sitePermissions, origin)
+        ? settings.sitePermissions[origin]
+        : undefined;
+      if (hostPerms && Object.prototype.hasOwnProperty.call(hostPerms, permission) && hostPerms[permission] !== undefined) {
+        return callback(Boolean(hostPerms[permission]));
+      }
+
+      // Dynamic Prompt with 30s expiry to prevent memory leaks
+      const reqId = ++permReqId;
+      const timeout = setTimeout(() => {
+        if (Object.prototype.hasOwnProperty.call(permissionCallbacks, reqId)) {
+          permissionCallbacks[reqId](false);
+          delete permissionCallbacks[reqId];
+          console.log(`Permission request ${reqId} timed out.`);
+        }
+      }, 30000);
+
+      permissionCallbacks[reqId] = (granted) => {
+        clearTimeout(timeout);
+        callback(Boolean(granted));
+      };
+
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        safeSend('permission-request', {
+          id: reqId,
+          permission,
+          origin
+        });
+      } else {
+        if (Object.prototype.hasOwnProperty.call(permissionCallbacks, reqId)) {
+          permissionCallbacks[reqId](false);
+        }
+      }
+      return;
+    }
+
+    if (permission === 'fullscreen') {
+      return callback(true);
+    }
+
+    if (permission === 'mediaKeySystem') {
+      return callback(!(settings.labs && settings.labs.block_drm));
+    }
+
+    // Default-deny all other permissions
+    callback(false);
+  });
+}
 
 async function initAdBlocker(enabled = false) {
   const sess = session.fromPartition('persist:leef-session');
@@ -222,6 +452,7 @@ async function initAdBlocker(enabled = false) {
       blocker.disableBlockingInSession(sess);
       adblockerEnabled = false;
     }
+    registerUnifiedBeforeRequest(sess);
     return;
   }
 
@@ -275,7 +506,7 @@ async function initAdBlocker(enabled = false) {
           if (stats.domains.size < 50) {
             stats.domains.add(urlObj.hostname);
           }
-        } catch (e) {}
+        } catch (e) { }
       } else {
         stats.ads++;
       }
@@ -301,6 +532,7 @@ async function initAdBlocker(enabled = false) {
     }, 1000);
 
     adblockerEnabled = true;
+    registerUnifiedBeforeRequest(sess);
   } catch (err) {
     console.error('AdBlocker error:', err);
     safeSend('adblock-status', 'error');
@@ -309,85 +541,736 @@ async function initAdBlocker(enabled = false) {
   }
 }
 
-// --- AUTO UPDATER CONFIGURATION ---
-if (!isDev) {
+// --- AUTO UPDATER & NATIVE MACOS UPDATE ENGINE ---
+const updateState = {
+  status: 'idle', // 'idle' | 'checking' | 'available' | 'downloading' | 'downloaded' | 'error'
+  version: null,
+  tag: null,
+  releaseNotes: null,
+  percent: 0,
+  assetUrl: null,
+  assetName: null,
+  stagedAppPath: null,
+  stagedInstallerPath: null,
+  downloadedViaAutoUpdater: false
+};
+
+function normalizeVersion(v) {
+  return String(v || '').trim().replace(/^v/i, '').split('-')[0];
+}
+
+function compareVersions(a, b) {
+  const pa = normalizeVersion(a).split('.').map(n => parseInt(n, 10) || 0);
+  const pb = normalizeVersion(b).split('.').map(n => parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const na = pa[i] || 0;
+    const nb = pb[i] || 0;
+    if (na > nb) return 1;
+    if (na < nb) return -1;
+  }
+  return 0;
+}
+
+function getPendingUpdateDir() {
+  return path.join(app.getPath('userData'), 'pending-update');
+}
+
+function getPendingUpdateStateFile() {
+  return path.join(getPendingUpdateDir(), 'update-state.json');
+}
+
+function savePendingUpdateState(data) {
+  try {
+    const dir = getPendingUpdateDir();
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(getPendingUpdateStateFile(), JSON.stringify(data, null, 2), 'utf8');
+  } catch (e) {
+    console.warn('Leef Updater: Failed to persist update state:', e.message);
+  }
+}
+
+function clearPendingUpdateDir() {
+  try {
+    const dir = getPendingUpdateDir();
+    if (fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  } catch (e) {
+    console.warn('Leef Updater: Failed to clean pending-update dir:', e.message);
+  }
+}
+
+function hasValidStagedUpdate(expectedVersion = null) {
+  if (updateState.status !== 'downloaded') return false;
+  if (expectedVersion && normalizeVersion(updateState.version) !== normalizeVersion(expectedVersion)) {
+    return false;
+  }
+  if (process.platform === 'darwin') {
+    return Boolean(updateState.stagedAppPath && fs.existsSync(updateState.stagedAppPath));
+  }
+  if (updateState.downloadedViaAutoUpdater) return true;
+  if (updateState.stagedInstallerPath && fs.existsSync(updateState.stagedInstallerPath)) return true;
+  return false;
+}
+
+function getPublicUpdateState() {
+  return {
+    status: updateState.status,
+    version: updateState.version,
+    tag: updateState.tag || (updateState.version ? `v${ normalizeVersion(updateState.version) }` : null),
+    releaseNotes: updateState.releaseNotes || '',
+    percent: updateState.percent || 0
+  };
+}
+
+function broadcastUpdateState() {
+  safeSend('update-state', getPublicUpdateState());
+}
+
+function cleanupAndRestoreUpdateState() {
+  const currentVersion = app.getVersion();
+
+  // 1. Check our own pending-update directory
+  try {
+    const stateFile = getPendingUpdateStateFile();
+    if (fs.existsSync(stateFile)) {
+      const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      const savedVer = normalizeVersion(saved?.version);
+      if (!savedVer || compareVersions(savedVer, currentVersion) <= 0) {
+        // Already updated or older than running version — silently clean up disk space
+        clearPendingUpdateDir();
+      } else if (process.platform === 'darwin' && saved.appPath && fs.existsSync(saved.appPath)) {
+        updateState.status = 'downloaded';
+        updateState.version = savedVer;
+        updateState.tag = saved.tag || `v${savedVer}`;
+        updateState.releaseNotes = saved.releaseNotes || '';
+        updateState.percent = 100;
+        updateState.stagedAppPath = saved.appPath;
+      } else if (process.platform !== 'darwin' && saved.installerPath && fs.existsSync(saved.installerPath)) {
+        updateState.status = 'downloaded';
+        updateState.version = savedVer;
+        updateState.tag = saved.tag || `v${savedVer}`;
+        updateState.releaseNotes = saved.releaseNotes || '';
+        updateState.percent = 100;
+        updateState.stagedInstallerPath = saved.installerPath;
+      } else {
+        clearPendingUpdateDir();
+      }
+    } else if (fs.existsSync(getPendingUpdateDir())) {
+      // Incomplete download from a previous session — wipe it cleanly
+      clearPendingUpdateDir();
+    }
+  } catch (e) {
+    clearPendingUpdateDir();
+  }
+
+  // 2. Clean or restore electron-updater's cache directory on Windows/Linux
+  if (process.platform !== 'darwin') {
+    const baseLocal = process.env.LOCALAPPDATA || path.join(app.getPath('userData'), '..');
+    const updaterDirs = [
+      path.join(baseLocal, 'private-browser-updater', 'pending'),
+      path.join(baseLocal, 'leef-browser-updater', 'pending'),
+      path.join(app.getPath('userData'), '..', 'private-browser-updater', 'pending')
+    ];
+    for (const pendingDir of updaterDirs) {
+      try {
+        if (!fs.existsSync(pendingDir)) continue;
+        const infoPath = path.join(pendingDir, 'update-info.json');
+        let activeFileName = null;
+        let cachedVer = null;
+
+        if (fs.existsSync(infoPath)) {
+          try {
+            const info = JSON.parse(fs.readFileSync(infoPath, 'utf8'));
+            activeFileName = info?.fileName || null;
+            const verMatch = activeFileName && activeFileName.match(/(\d+\.\d+\.\d+)/);
+            cachedVer = normalizeVersion(info?.version || (verMatch ? verMatch[1] : ''));
+          } catch (e) { }
+        }
+
+        if (cachedVer && compareVersions(cachedVer, currentVersion) <= 0) {
+          // Stale installer from current or older version — delete all files in pending/
+          fs.rmSync(pendingDir, { recursive: true, force: true });
+          continue;
+        }
+
+        // Remove any orphaned/duplicate installer files in pendingDir
+        const entries = fs.readdirSync(pendingDir);
+        for (const entry of entries) {
+          if (entry === 'update-info.json') continue;
+          if (activeFileName && entry === activeFileName && cachedVer && compareVersions(cachedVer, currentVersion) > 0) {
+            const fullInstaller = path.join(pendingDir, entry);
+            if (updateState.status !== 'downloaded' && fs.existsSync(fullInstaller)) {
+              updateState.status = 'downloaded';
+              updateState.version = cachedVer;
+              updateState.tag = `v${cachedVer}`;
+              updateState.percent = 100;
+              updateState.stagedInstallerPath = fullInstaller;
+            }
+          } else {
+            // Delete duplicate/partial/unreferenced installer binaries
+            try { fs.rmSync(path.join(pendingDir, entry), { recursive: true, force: true }); } catch (e) { }
+          }
+        }
+      } catch (e) { }
+    }
+  }
+}
+
+function findAppBundleInDir(dir, depth = 0) {
+  if (depth > 2 || !fs.existsSync(dir)) return null;
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.isDirectory() && entry.name.endsWith('.app') && !entry.name.startsWith('.')) {
+      return path.join(dir, entry.name);
+    }
+  }
+  for (const entry of entries) {
+    if (entry.isDirectory() && !entry.name.startsWith('.') && entry.name !== '__MACOSX') {
+      const found = findAppBundleInDir(path.join(dir, entry.name), depth + 1);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function streamDownloadToFile(urlStr, destPath, onProgress, redirectCount = 0) {
+  return new Promise((resolve, reject) => {
+    if (redirectCount > 8) {
+      return reject(new Error('Too many redirects while downloading update'));
+    }
+    let parsed;
+    try {
+      parsed = new URL(urlStr);
+    } catch (e) {
+      return reject(new Error('Invalid update download URL'));
+    }
+    if (parsed.protocol !== 'https:') {
+      return reject(new Error('Update download requires HTTPS'));
+    }
+
+    const req = https.get(urlStr, {
+      headers: {
+        'User-Agent': `Leef-Browser/${app.getVersion()}`,
+        'Accept': '*/*'
+      }
+    }, (res) => {
+      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+        res.resume();
+        const nextUrl = new URL(res.headers.location, urlStr).href;
+        return resolve(streamDownloadToFile(nextUrl, destPath, onProgress, redirectCount + 1));
+      }
+      if (res.statusCode !== 200) {
+        res.resume();
+        return reject(new Error(`Update download failed with HTTP ${res.statusCode}`));
+      }
+
+      const totalBytes = parseInt(res.headers['content-length'] || '0', 10) || 0;
+      let receivedBytes = 0;
+      let lastEmit = 0;
+
+      const fileStream = fs.createWriteStream(destPath);
+      res.on('data', (chunk) => {
+        receivedBytes += chunk.length;
+        const now = Date.now();
+        if (onProgress && (now - lastEmit >= 80 || (totalBytes > 0 && receivedBytes === totalBytes))) {
+          lastEmit = now;
+          const rawPct = totalBytes > 0 ? (receivedBytes / totalBytes) * 95 : 50;
+          onProgress({
+            percent: Math.min(95, Math.max(1, rawPct)),
+            transferred: receivedBytes,
+            total: totalBytes
+          });
+        }
+      });
+
+      res.pipe(fileStream);
+
+      fileStream.on('finish', () => {
+        fileStream.close(() => resolve());
+      });
+
+      fileStream.on('error', (err) => {
+        res.destroy();
+        try { fs.rmSync(destPath, { force: true }); } catch (e) { }
+        reject(err);
+      });
+    });
+
+    req.on('error', (err) => {
+      try { fs.rmSync(destPath, { force: true }); } catch (e) { }
+      reject(err);
+    });
+  });
+}
+
+async function fetchLatestMacReleaseInfo() {
+  // Primary: GitHub Releases API
+  try {
+    const res = await fetch('https://api.github.com/repos/git-QTech/leef/releases/latest', {
+      headers: {
+        'User-Agent': `Leef-Browser/${app.getVersion()}`,
+        'Accept': 'application/vnd.github+json'
+      }
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const rawTag = String(data.tag_name || '').trim();
+      const version = normalizeVersion(rawTag || data.name);
+      const tag = rawTag || `v${version}`;
+      const assets = Array.isArray(data.assets) ? data.assets : [];
+
+      const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
+      const zipAssets = assets.filter(a => typeof a.name === 'string' && a.name.toLowerCase().endsWith('.zip') && !a.name.toLowerCase().includes('win') && !a.name.toLowerCase().includes('linux'));
+      const dmgAssets = assets.filter(a => typeof a.name === 'string' && a.name.toLowerCase().endsWith('.dmg'));
+
+      const chosenAsset =
+        zipAssets.find(a => a.name.toLowerCase().includes(arch)) ||
+        zipAssets.find(a => a.name.toLowerCase().includes('universal')) ||
+        zipAssets.find(a => a.name.toLowerCase().includes('mac')) ||
+        zipAssets[0] ||
+        dmgAssets.find(a => a.name.toLowerCase().includes(arch)) ||
+        dmgAssets.find(a => a.name.toLowerCase().includes('universal')) ||
+        dmgAssets[0];
+
+      if (version && chosenAsset && chosenAsset.browser_download_url) {
+        return {
+          version,
+          tag,
+          releaseNotes: data.body || '',
+          assetUrl: chosenAsset.browser_download_url,
+          assetName: chosenAsset.name
+        };
+      }
+    }
+  } catch (e) {
+    console.warn('Leef macOS Updater: GitHub API check failed, trying latest-mac.yml fallback:', e.message);
+  }
+
+  // Fallback: latest-mac.yml from GitHub Releases (no API rate limit)
+  const ymlRes = await fetch('https://github.com/git-QTech/leef/releases/latest/download/latest-mac.yml', {
+    headers: { 'User-Agent': `Leef-Browser/${app.getVersion()}` }
+  });
+  if (!ymlRes.ok) {
+    throw new Error(`Could not fetch latest-mac.yml (HTTP ${ymlRes.status})`);
+  }
+  const ymlText = await ymlRes.text();
+  const verMatch = ymlText.match(/^version:\s*['"]?([^\s'"]+)['"]?/m);
+  const pathMatch = ymlText.match(/^path:\s*['"]?([^\r\n'"]+)['"]?/m);
+  if (!verMatch || !pathMatch) {
+    throw new Error('Invalid latest-mac.yml format');
+  }
+  const version = normalizeVersion(verMatch[1]);
+  const fileName = pathMatch[1].trim();
+  const tag = `v${version}`;
+  const assetUrl = `https://github.com/git-QTech/leef/releases/download/${tag}/${encodeURIComponent(fileName).replace(/%2F/g, '/')}`;
+  return {
+    version,
+    tag,
+    releaseNotes: '',
+    assetUrl,
+    assetName: fileName
+  };
+}
+
+async function downloadMacUpdate() {
+  if (hasValidStagedUpdate()) {
+    safeSend('update-downloaded', getPublicUpdateState());
+    broadcastUpdateState();
+    return;
+  }
+  if (updateState.status === 'downloading') {
+    safeSend('update-download-progress', getPublicUpdateState());
+    broadcastUpdateState();
+    return;
+  }
+
+  try {
+    if (!updateState.assetUrl || !updateState.version) {
+      const info = await fetchLatestMacReleaseInfo();
+      if (compareVersions(info.version, app.getVersion()) <= 0) {
+        updateState.status = 'idle';
+        safeSend('update-available', 'none');
+        broadcastUpdateState();
+        return;
+      }
+      updateState.version = info.version;
+      updateState.tag = info.tag;
+      updateState.releaseNotes = info.releaseNotes;
+      updateState.assetUrl = info.assetUrl;
+      updateState.assetName = info.assetName;
+    }
+
+    // Wipe any previous staged files before downloading so disk space never accumulates
+    clearPendingUpdateDir();
+    const stageDir = getPendingUpdateDir();
+    fs.mkdirSync(stageDir, { recursive: true });
+
+    updateState.status = 'downloading';
+    updateState.percent = 1;
+    safeSend('update-download-progress', getPublicUpdateState());
+    broadcastUpdateState();
+
+    const isDmg = String(updateState.assetName || updateState.assetUrl).toLowerCase().endsWith('.dmg');
+    const archivePath = path.join(stageDir, isDmg ? 'update.dmg' : 'update.zip');
+    const extractDir = path.join(stageDir, 'extracted');
+    fs.mkdirSync(extractDir, { recursive: true });
+
+    await streamDownloadToFile(updateState.assetUrl, archivePath, (prog) => {
+      updateState.percent = Math.round(prog.percent);
+      safeSend('update-download-progress', {
+        ...getPublicUpdateState(),
+        percent: updateState.percent,
+        transferred: prog.transferred,
+        total: prog.total
+      });
+    });
+
+    updateState.percent = 97;
+    safeSend('update-download-progress', getPublicUpdateState());
+
+    if (isDmg) {
+      const mntDir = path.join(stageDir, 'mnt');
+      fs.mkdirSync(mntDir, { recursive: true });
+      try {
+        await execAsync(`/usr/bin/hdiutil attach -nobrowse -readonly -mountpoint "${mntDir}" "${archivePath}"`, { timeout: 60000 });
+        const mountedApp = findAppBundleInDir(mntDir);
+        if (!mountedApp) {
+          throw new Error('No .app bundle found inside downloaded DMG');
+        }
+        const destApp = path.join(extractDir, path.basename(mountedApp));
+        await execAsync(`/usr/bin/ditto "${mountedApp}" "${destApp}"`, { timeout: 120000 });
+      } finally {
+        await execAsync(`/usr/bin/hdiutil detach "${mntDir}" -force`, { timeout: 30000 }).catch(() => { });
+        try { fs.rmSync(mntDir, { recursive: true, force: true }); } catch (e) { }
+      }
+    } else {
+      await execAsync(`/usr/bin/ditto -xk "${archivePath}" "${extractDir}"`, { timeout: 120000 });
+    }
+
+    // Delete the downloaded archive immediately after extraction to free disk space
+    try { fs.rmSync(archivePath, { force: true }); } catch (e) { }
+
+    const stagedAppPath = findAppBundleInDir(extractDir);
+    if (!stagedAppPath || !fs.existsSync(stagedAppPath)) {
+      throw new Error('Extracted update did not contain a valid macOS .app bundle');
+    }
+
+    // Strip macOS Gatekeeper quarantine attributes so unsigned updates launch without warnings
+    await execAsync(`/usr/bin/xattr -cr "${stagedAppPath}"`, { timeout: 30000 }).catch(() => { });
+
+    updateState.stagedAppPath = stagedAppPath;
+    updateState.status = 'downloaded';
+    updateState.percent = 100;
+
+    savePendingUpdateState({
+      version: updateState.version,
+      tag: updateState.tag,
+      releaseNotes: updateState.releaseNotes,
+      appPath: stagedAppPath
+    });
+
+    safeSend('update-downloaded', getPublicUpdateState());
+    broadcastUpdateState();
+  } catch (err) {
+    console.error('Leef macOS Updater download error:', err);
+    clearPendingUpdateDir();
+    updateState.status = 'error';
+    updateState.percent = 0;
+    safeSend('update-available', 'error');
+    broadcastUpdateState();
+  }
+}
+
+let macQuitInstallTriggered = false;
+
+function installMacUpdateAndRestart(relaunch = true) {
+  if (macQuitInstallTriggered) return true;
+  if (!updateState.stagedAppPath || !fs.existsSync(updateState.stagedAppPath)) {
+    return false;
+  }
+  macQuitInstallTriggered = true;
+
+  const exePath = app.getPath('exe');
+  const appMarker = '.app/Contents/MacOS/';
+  const markerIdx = exePath.indexOf(appMarker);
+  let targetAppPath = markerIdx !== -1
+    ? exePath.slice(0, markerIdx + 4)
+    : '/Applications/Leef Browser.app';
+
+  // If running from a mounted read-only DMG volume, install into /Applications
+  if (targetAppPath.startsWith('/Volumes/')) {
+    targetAppPath = '/Applications/Leef Browser.app';
+  }
+
+  const stageDir = getPendingUpdateDir();
+  const scriptPath = path.join(os.tmpdir(), `leef-mac-updater-${process.pid}.sh`);
+  const helperPath = path.join(os.tmpdir(), `leef-mac-privileged-${process.pid}.sh`);
+
+  const helperScript = [
+    '#!/bin/sh',
+    'set -e',
+    'STAGED_APP="$1"',
+    'TARGET_APP="$2"',
+    'rm -rf "$TARGET_APP"',
+    'if ! mv -f "$STAGED_APP" "$TARGET_APP" 2>/dev/null; then',
+    '  /usr/bin/ditto "$STAGED_APP" "$TARGET_APP"',
+    '  rm -rf "$STAGED_APP"',
+    'fi',
+    '/usr/bin/xattr -cr "$TARGET_APP" 2>/dev/null || true'
+  ].join('\n') + '\n';
+
+  const mainScript = [
+    '#!/bin/sh',
+    'PID="$1"',
+    'STAGED_APP="$2"',
+    'TARGET_APP="$3"',
+    'STAGE_DIR="$4"',
+    'RELAUNCH="$5"',
+    'HELPER_SH="$6"',
+    'i=0',
+    'while kill -0 "$PID" 2>/dev/null && [ $i -lt 75 ]; do',
+    '  sleep 0.2',
+    '  i=$((i + 1))',
+    'done',
+    'if ! /bin/sh "$HELPER_SH" "$STAGED_APP" "$TARGET_APP" 2>/dev/null; then',
+    '  /usr/bin/osascript -e "do shell script \\"/bin/sh \'$HELPER_SH\' \'$STAGED_APP\' \'$TARGET_APP\'\\" with administrator privileges" >/dev/null 2>&1 || true',
+    'fi',
+    'rm -rf "$STAGE_DIR" "$HELPER_SH" 2>/dev/null || true',
+    'if [ "$RELAUNCH" = "1" ]; then',
+    '  open -n "$TARGET_APP" >/dev/null 2>&1 || open "$TARGET_APP" >/dev/null 2>&1',
+    'fi',
+    'rm -f "$0" 2>/dev/null || true'
+  ].join('\n') + '\n';
+
+  try {
+    fs.writeFileSync(helperPath, helperScript, { mode: 0o755 });
+    fs.writeFileSync(scriptPath, mainScript, { mode: 0o755 });
+    const child = spawn('/bin/sh', [
+      scriptPath,
+      String(process.pid),
+      updateState.stagedAppPath,
+      targetAppPath,
+      stageDir,
+      relaunch ? '1' : '0',
+      helperPath
+    ], {
+      detached: true,
+      stdio: 'ignore'
+    });
+    child.unref();
+    if (relaunch) {
+      app.exit(0);
+    }
+    return true;
+  } catch (err) {
+    console.error('Leef macOS Updater install error:', err);
+    return false;
+  }
+}
+
+if (!isDev && process.platform !== 'darwin') {
   autoUpdater.autoDownload = false; // Don't download automatically
   autoUpdater.autoInstallOnAppQuit = true;
 
   autoUpdater.on('checking-for-update', () => {
     console.log('Checking for update...');
+    if (updateState.status !== 'downloading' && updateState.status !== 'downloaded') {
+      updateState.status = 'checking';
+      broadcastUpdateState();
+    }
   });
 
   autoUpdater.on('update-available', (info) => {
-    console.log('Update available:', info.version);
-    safeSend('update-available', {
-      version: info.version,
-      tag: info.version,
-      releaseNotes: info.releaseNotes
-    });
+    const ver = normalizeVersion(info?.version);
+    const tag = String(info?.version || '').startsWith('v') ? info.version : `v${ver}`;
+    console.log('Update available:', ver);
+
+    // If this version is already downloaded on disk, never ask the user to download it again!
+    if (hasValidStagedUpdate(ver)) {
+      updateState.status = 'downloaded';
+      updateState.percent = 100;
+      safeSend('update-downloaded', getPublicUpdateState());
+      broadcastUpdateState();
+      return;
+    }
+
+    updateState.status = 'available';
+    updateState.version = ver;
+    updateState.tag = tag;
+    updateState.releaseNotes = info?.releaseNotes || '';
+    updateState.percent = 0;
+
+    safeSend('update-available', getPublicUpdateState());
+    broadcastUpdateState();
   });
 
-  autoUpdater.on('update-not-available', (info) => {
+  autoUpdater.on('update-not-available', () => {
     console.log('Update not available.');
-    safeSend('update-available', 'none');
+    if (!hasValidStagedUpdate() && updateState.status !== 'downloading') {
+      updateState.status = 'idle';
+      safeSend('update-available', 'none');
+      broadcastUpdateState();
+    }
   });
 
   autoUpdater.on('error', (err) => {
     console.error('Auto-updater error:', err);
+    if (hasValidStagedUpdate()) {
+      // Preserve ready-to-restart state even if a background check fails
+      safeSend('update-downloaded', getPublicUpdateState());
+      broadcastUpdateState();
+      return;
+    }
+    updateState.status = 'error';
     safeSend('update-available', 'error');
+    broadcastUpdateState();
   });
 
   autoUpdater.on('download-progress', (progressObj) => {
-    safeSend('update-download-progress', progressObj);
+    updateState.status = 'downloading';
+    updateState.percent = Math.min(100, Math.max(0, Math.round(Number(progressObj?.percent) || 0)));
+    safeSend('update-download-progress', {
+      ...progressObj,
+      ...getPublicUpdateState(),
+      percent: updateState.percent
+    });
   });
 
   autoUpdater.on('update-downloaded', (info) => {
-    console.log('Update downloaded; will install on quit.');
-    safeSend('update-downloaded', info);
+    const ver = normalizeVersion(info?.version || updateState.version);
+    console.log('Update downloaded; will install on quit:', ver);
+    updateState.status = 'downloaded';
+    if (ver) {
+      updateState.version = ver;
+      updateState.tag = `v${ver}`;
+    }
+    updateState.percent = 100;
+    updateState.downloadedViaAutoUpdater = true;
+    if (info?.downloadedFile && fs.existsSync(info.downloadedFile)) {
+      updateState.stagedInstallerPath = info.downloadedFile;
+    }
+    savePendingUpdateState({
+      version: updateState.version,
+      tag: updateState.tag,
+      releaseNotes: updateState.releaseNotes,
+      installerPath: updateState.stagedInstallerPath || null
+    });
+    safeSend('update-downloaded', getPublicUpdateState());
+    broadcastUpdateState();
   });
 }
 
 async function checkForUpdates(manual = false) {
+  // Never reset UI or re-download if an update is already downloaded or currently downloading
+  if (hasValidStagedUpdate()) {
+    safeSend('update-downloaded', getPublicUpdateState());
+    broadcastUpdateState();
+    return;
+  }
+  if (updateState.status === 'downloading') {
+    safeSend('update-download-progress', getPublicUpdateState());
+    broadcastUpdateState();
+    return;
+  }
+
   if (isDev) {
     console.log('Leef Browser: Bypassing real update check (Dev Mode).');
     if (manual) {
-      await new Promise(resolve => setTimeout(resolve, 1000));
+      updateState.status = 'checking';
+      broadcastUpdateState();
+      await new Promise(resolve => setTimeout(resolve, 600));
+      updateState.status = 'idle';
       safeSend('update-available', 'none');
+      broadcastUpdateState();
+    }
+    return;
+  }
+
+  if (process.platform === 'darwin') {
+    try {
+      updateState.status = 'checking';
+      broadcastUpdateState();
+      const info = await fetchLatestMacReleaseInfo();
+      if (compareVersions(info.version, app.getVersion()) <= 0) {
+        updateState.status = 'idle';
+        safeSend('update-available', 'none');
+        broadcastUpdateState();
+        return;
+      }
+      if (hasValidStagedUpdate(info.version)) {
+        updateState.status = 'downloaded';
+        updateState.percent = 100;
+        safeSend('update-downloaded', getPublicUpdateState());
+        broadcastUpdateState();
+        return;
+      }
+      updateState.status = 'available';
+      updateState.version = info.version;
+      updateState.tag = info.tag;
+      updateState.releaseNotes = info.releaseNotes;
+      updateState.assetUrl = info.assetUrl;
+      updateState.assetName = info.assetName;
+      updateState.percent = 0;
+      safeSend('update-available', getPublicUpdateState());
+      broadcastUpdateState();
+    } catch (err) {
+      console.error('macOS Update check failed:', err);
+      updateState.status = 'error';
+      if (manual) safeSend('update-available', 'error');
+      broadcastUpdateState();
     }
     return;
   }
 
   try {
-    if (manual) {
-      await autoUpdater.checkForUpdates();
-    } else {
-      await autoUpdater.checkForUpdatesAndNotify();
-    }
+    await autoUpdater.checkForUpdates();
   } catch (err) {
     console.error('Update check failed:', err);
+    updateState.status = 'error';
     if (manual) safeSend('update-available', 'error');
+    broadcastUpdateState();
   }
 }
 
-
+ipcMain.on('get-update-state', (event) => {
+  if (!isTrustedSender(event)) { event.returnValue = { status: 'idle' }; return; }
+  event.returnValue = getPublicUpdateState();
+});
 
 ipcMain.on('get-app-version', (event) => {
+  if (!isTrustedSender(event)) { event.returnValue = ''; return; }
   event.returnValue = app.getVersion();
 });
 
 ipcMain.on('get-repo-slug', (event) => {
+  if (!isTrustedSender(event)) { event.returnValue = ''; return; }
   event.returnValue = 'git-QTech/leef';
 });
 
-ipcMain.on('exit-app', () => {
+ipcMain.on('get-memory-usage', (event) => {
+  if (!isTrustedSender(event)) { event.returnValue = 0; return; }
+  event.returnValue = process.memoryUsage().rss;
+});
+
+ipcMain.on('get-offline-path', (event) => {
+  if (!isTrustedSender(event)) { event.returnValue = ''; return; }
+  event.returnValue = path.join(__dirname, 'offline.html');
+});
+
+ipcMain.on('exit-app', (event) => {
+  if (!isTrustedSender(event)) return;
   app.quit();
 });
 
-ipcMain.on('window-minimize', () => {
+ipcMain.on('window-minimize', (event) => {
+  if (!isTrustedSender(event)) return;
   if (mainWindow) mainWindow.minimize();
 });
 
-ipcMain.on('window-maximize', () => {
+ipcMain.on('window-maximize', (event) => {
+  if (!isTrustedSender(event)) return;
   if (mainWindow) {
     if (mainWindow.isMaximized()) {
       mainWindow.unmaximize();
@@ -397,23 +1280,26 @@ ipcMain.on('window-maximize', () => {
   }
 });
 
-ipcMain.on('window-close', () => {
+ipcMain.on('window-close', (event) => {
+  if (!isTrustedSender(event)) return;
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
 });
 
 let isCriticalMode = false;
 ipcMain.on('set-critical-mode', (event, active) => {
-  isCriticalMode = active;
+  if (!isTrustedSender(event)) return;
+  isCriticalMode = Boolean(active);
   if (isCriticalMode) {
     console.log('Leef Browser: CRITICAL MODE ACTIVE. DevTools and External Navigation restricted.');
-    // Close DevTools if open
     if (mainWindow && mainWindow.webContents.isDevToolsOpened()) {
       mainWindow.webContents.closeDevTools();
     }
   }
+  registerUnifiedBeforeRequest(session.fromPartition('persist:leef-session'));
 });
 
 ipcMain.handle('fetch-autocomplete', async (event, query) => {
+  if (!isTrustedSender(event)) return [];
   try {
     const fetchUrl = 'https://suggestqueries.google.com/complete/search?client=chrome&q=' + encodeURIComponent(query);
     const response = await fetch(fetchUrl, {
@@ -427,6 +1313,65 @@ ipcMain.handle('fetch-autocomplete', async (event, query) => {
     return [];
   }
 });
+
+ipcMain.handle('fetch-rss', async (event, url) => {
+  if (!isTrustedSender(event)) throw new Error('Untrusted sender');
+  if (isCriticalMode || !isSafeHttpUrl(url)) throw new Error('Invalid or blocked URL');
+  const parsed = new URL(url);
+  if (isPrivateOrLocalHost(parsed.hostname)) {
+    throw new Error('Blocked private or local address');
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(parsed.href, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+        'Accept': 'application/rss+xml, application/xml, text/xml, application/atom+xml, */*;q=0.8'
+      }
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (response.url) {
+      const finalUrl = new URL(response.url);
+      if ((finalUrl.protocol !== 'http:' && finalUrl.protocol !== 'https:') || isPrivateOrLocalHost(finalUrl.hostname)) {
+        throw new Error('Blocked redirect to unsafe address');
+      }
+    }
+    const text = await response.text();
+    if (text.length > 2 * 1024 * 1024) {
+      throw new Error('Feed too large');
+    }
+    return text;
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+ipcMain.handle('fetch-espn', async (event, url) => {
+  if (!isTrustedSender(event)) throw new Error('Untrusted sender');
+  if (isCriticalMode) throw new Error('Blocked in Critical Mode');
+  const parsed = new URL(url);
+  if (parsed.protocol !== 'https:' || parsed.hostname !== 'site.api.espn.com') {
+    throw new Error('Blocked: Disallowed ESPN URL');
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(parsed.href, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+        'Accept': 'application/json'
+      }
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return await response.json();
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
 
 function getOSFriendlyName() {
   if (process.platform === 'linux') {
@@ -510,10 +1455,20 @@ async function generateDiagnosticLog(error = 'None') {
   ].join('\n');
 
   fs.writeFileSync(path.normalize(logPath), logContent);
+  knownDownloadedFiles.add(path.resolve(logPath));
+}
+
+function execAsync(cmd, options = {}) {
+  return new Promise((resolve, reject) => {
+    exec(cmd, { encoding: 'utf8', windowsHide: true, ...options }, (err, stdout) => {
+      if (err) return reject(err);
+      resolve(stdout || '');
+    });
+  });
 }
 
 async function runKeyCheck() {
-  if (process.argv.includes('--recovery')) {
+  if (isRecoveryMode || process.argv.includes('--recovery')) {
     isRecoveryMode = true;
     return;
   }
@@ -521,7 +1476,7 @@ async function runKeyCheck() {
   if (process.platform === 'darwin') {
     try {
       const cmd = 'osascript -l JavaScript -e "ObjC.import(\'Cocoa\'); ($.NSEvent.modifierFlags & $.NSEventModifierFlagShift) > 0"';
-      const output = execSync(cmd, { timeout: 2000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      const output = (await execAsync(cmd, { timeout: 2000 })).trim();
       if (output === 'true') {
         isRecoveryMode = true;
         console.log('Leef Browser: Recovery Mode activated via Shift key (macOS).');
@@ -532,9 +1487,9 @@ async function runKeyCheck() {
     }
   } else if (process.platform === 'win32') {
     try {
-      // Fast check using partial assembly loading
+      // Fast check using partial assembly loading, overlapped with Chromium startup
       const cmd = 'powershell -NoProfile -NonInteractive -Command "[Reflection.Assembly]::LoadWithPartialName(\'System.Windows.Forms\') | Out-Null; [System.Windows.Forms.Control]::ModifierKeys"';
-      const output = execSync(cmd, { timeout: 2000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      const output = (await execAsync(cmd, { timeout: 2000 })).trim();
       if (output && output !== 'None' && output.includes('Shift')) {
         isRecoveryMode = true;
         console.log('Leef Browser: Recovery Mode activated via Shift key.');
@@ -545,7 +1500,7 @@ async function runKeyCheck() {
     }
   } else if (process.platform === 'linux') {
     try {
-      const listOutput = execSync('xinput --list', { timeout: 2000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+      const listOutput = await execAsync('xinput --list', { timeout: 2000 });
       const ids = [];
       const lines = listOutput.split('\n');
       for (const line of lines) {
@@ -558,7 +1513,7 @@ async function runKeyCheck() {
       }
       for (const id of ids) {
         try {
-          const queryOutput = execSync(`xinput query-state ${id}`, { timeout: 1000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+          const queryOutput = await execAsync(`xinput query-state ${id}`, { timeout: 1000 });
           if (queryOutput.includes('key[50]=down') || queryOutput.includes('key[62]=down')) {
             isRecoveryMode = true;
             console.log('Leef Browser: Recovery Mode activated via Shift key (Linux).');
@@ -575,47 +1530,22 @@ async function runKeyCheck() {
   }
 }
 
+// Start Shift-key check immediately in parallel with Electron/Chromium initialization
+const keyCheckPromise = runKeyCheck();
+
+let webContentsListenerRegistered = false;
+
 
 
 function createWindow() {
 
-  // Use pure in-memory partition for privacy
+  // Use persistent partition for webviews
   const sess = session.fromPartition('persist:leef-session');
 
-  // Hardened Critical Mode Blocker (v0.5.2)
-  sess.webRequest.onBeforeRequest((details, callback) => {
-    if (isCriticalMode) {
-      try {
-        const url = new URL(details.url);
-        const hostname = url.hostname.toLowerCase();
-        const protocol = url.protocol.toLowerCase();
-
-        // Allow internal Leef files and essential protocols
-        if (protocol === 'about:' || protocol === 'file:' || protocol === 'data:' || protocol === 'blob:') {
-          return callback({ cancel: false });
-        }
-
-        // Allow GitHub and all its subdomains/asset servers
-        const isGithub = hostname === 'github.com' ||
-          hostname.endsWith('.github.com') ||
-          hostname.endsWith('.githubusercontent.com') ||
-          hostname.endsWith('.githubassets.com') ||
-          hostname.endsWith('.github.io');
-
-        if (isGithub) {
-          return callback({ cancel: false });
-        }
-
-        // Block everything else
-        console.warn('Leef Browser: Hard-blocked request in Critical Mode:', details.url);
-        return callback({ cancel: true });
-      } catch (e) {
-        // If it's a protocol URL doesn't understand (like some data: formats), allow it to be safe
-        return callback({ cancel: false });
-      }
-    }
-    callback({ cancel: false });
-  });
+  // Register unified onBeforeRequest and default-deny permission handlers on startup
+  registerUnifiedBeforeRequest(sess);
+  setupPermissionHandler(sess, globalSettings);
+  setupPermissionHandler(session.defaultSession, globalSettings);
 
   if (process.platform === 'darwin') {
     const template = [
@@ -690,12 +1620,13 @@ function createWindow() {
     frame: !isLinux,
     transparent: isLinux,
     webPreferences: {
-      nodeIntegration: true,
-      contextIsolation: false,
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: false,
+      preload: path.join(__dirname, 'preload.cjs'),
       webviewTag: true,
       webSecurity: true,
-      backgroundThrottling: false,
-      plugins: true
+      backgroundThrottling: false
       // NOTE: Do NOT set session here. The main window UI (localStorage for bookmarks,
       // settings, etc.) must use Electron's default session to persist correctly.
       // file:// URL localStorage in a named partition does not flush to disk in Electron.
@@ -710,7 +1641,7 @@ function createWindow() {
       trafficLightPosition: { x: 12, y: 16 }
     } : {}),
     ...(!isLinux ? {
-      backgroundColor: '#000000' // Fixes "see-through" gaps in fullscreen (v0.6.0)
+      backgroundColor: isRecoveryMode ? '#121212' : '#ebfbeb'
     } : {}),
     icon: path.join(__dirname, 'images/icon.png')
   });
@@ -723,9 +1654,15 @@ function createWindow() {
     safeSend('window-state-changed', 'normal');
   });
   mainWindow.on('enter-full-screen', () => {
+    if (!isLinux && !mainWindow.isDestroyed()) {
+      mainWindow.setBackgroundColor('#000000'); // Fixes "see-through" gaps in fullscreen (v0.6.0)
+    }
     safeSend('window-state-changed', 'fullscreen');
   });
   mainWindow.on('leave-full-screen', () => {
+    if (!isLinux && !mainWindow.isDestroyed()) {
+      mainWindow.setBackgroundColor(isRecoveryMode ? '#121212' : '#ebfbeb');
+    }
     safeSend('window-state-changed', mainWindow.isMaximized() ? 'maximized' : 'normal');
     safeSend('leave-fullscreen-force');
 
@@ -741,19 +1678,6 @@ function createWindow() {
       }, 50);
     }
   });
-
-  // Explicitly force size and centering to override any OS-level window persistence
-  if (isRecoveryMode) {
-    mainWindow.setSize(900, 550);
-  } else {
-    mainWindow.setSize(1200, 800);
-  }
-  mainWindow.center();
-
-  // Force icon update for Windows Taskbar
-  if (process.platform === 'win32') {
-    mainWindow.setIcon(path.join(__dirname, 'images/icon.png'));
-  }
 
   // Decide if we are in dev or prod
   // For simplicity, we just load Vite's default dev server if running "npm run dev"
@@ -785,11 +1709,17 @@ function createWindow() {
       // Kill the "alpha bug" see-through borders by disabling resizing (v0.6.0)
       mainWindow.setResizable(false);
     }
+    if (!isLinux && !mainWindow.isDestroyed()) {
+      mainWindow.setBackgroundColor('#000000');
+    }
     mainWindow.setFullScreen(true);
     safeSend('window-state-changed', 'fullscreen');
   });
   mainWindow.webContents.on('leave-html-full-screen', () => {
     mainWindow.setFullScreen(false);
+    if (!isLinux && !mainWindow.isDestroyed()) {
+      mainWindow.setBackgroundColor(isRecoveryMode ? '#121212' : '#ebfbeb');
+    }
     if (process.platform === 'win32') {
       mainWindow.setMenuBarVisibility(true);
       mainWindow.setResizable(true);
@@ -813,7 +1743,9 @@ function createWindow() {
   });
 
   // Consolidated global shortcut handler for all webContents (v0.3.5)
-  app.on('web-contents-created', (event, contents) => {
+  if (!webContentsListenerRegistered) {
+    webContentsListenerRegistered = true;
+    app.on('web-contents-created', (event, contents) => {
     contents.setMaxListeners(100);
 
     // Perf fix: Forcibly clear all listeners when the webview/contents is destroyed
@@ -846,7 +1778,7 @@ function createWindow() {
       // Fullscreen Escape handling
       if (input.key === 'Escape' && input.type === 'keyDown') {
         if (mainWindow && mainWindow.isFullScreen()) {
-          contents.executeJavaScript('if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); }').catch(() => {});
+          contents.executeJavaScript('if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); }').catch(() => { });
           mainWindow.setFullScreen(false);
           safeSend('leave-fullscreen-force');
         }
@@ -880,10 +1812,7 @@ function createWindow() {
       if (isCriticalMode) {
         try {
           const url = new URL(navigationUrl);
-          const isGithubReleases = url.hostname === 'github.com' && url.pathname.startsWith('/git-QTech/leef/releases');
-          const isInternal = navigationUrl.startsWith('file://');
-
-          if (!isGithubReleases && !isInternal) {
+          if (!isAllowedInCriticalMode(navigationUrl)) {
             console.warn('Leef Browser: will-navigate blocked in Critical Mode:', navigationUrl);
             event.preventDefault();
             if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('critical-mode-blocked-nav');
@@ -926,7 +1855,8 @@ function createWindow() {
         safeSend('drm-detected', { webContentsId: contents.id });
       }
     });
-  });
+    });
+  }
 }
 
 // Tracking domain lists
@@ -945,9 +1875,12 @@ const AD_DOMAINS_STRICT = [
   'yimg.com', 'advertising.com', 'yieldmo.com', 'bounceexchange.com',
   'bluekai.com', 'exelator.com', 'tapad.com', 'liveramp.com'
 ];
+const AD_DOMAINS_STANDARD_SET = new Set(AD_DOMAINS_STANDARD);
+const AD_DOMAINS_STRICT_SET = new Set(AD_DOMAINS_STRICT);
 
 ipcMain.on('apply-settings', async (event, settings) => {
-  if (isRecoveryMode) return;
+  if (!isTrustedSender(event)) return;
+  if (isRecoveryMode || !settings || typeof settings !== 'object') return;
   globalSettings = settings;
 
   const sess = session.fromPartition('persist:leef-session');
@@ -961,14 +1894,9 @@ ipcMain.on('apply-settings', async (event, settings) => {
   if (settings.language === 'it') acceptLang = 'it-IT,it,en;q=0.9';
 
   // Custom User Agent & Language
-  // We explicitly regenerate the UA to ensure that turning off "Stealth UA" actually
-  // restores the "Leef Browser" identifier, as sess.getUserAgent() might have been 
-  // modified in a previous apply-settings call.
   const DEFAULT_UA = sess.getUserAgent().replace(/Leef\s?Browser\/[0-9.]+\s?/gi, '').replace(/Electron\/[0-9.]+\s/g, '');
   let ua = settings.customUa || DEFAULT_UA;
 
-  // Stealth User Agent (Labs): Remove "Leef Browser/vX.X.X" if flag is enabled
-  // Default behavior is to INCLUDE Leef Browser if stealth is OFF and no custom UA is set.
   if (!settings.customUa && !(settings.labs?.fingerprint_master && settings.labs?.stealth_ua)) {
     ua = `${DEFAULT_UA} Leef Browser/${app.getVersion()}`;
   }
@@ -983,56 +1911,20 @@ ipcMain.on('apply-settings', async (event, settings) => {
     await initAdBlocker(false).catch(err => console.error('Background AdBlocker disable failed:', err));
   }
 
-  // Unified onBeforeRequest Handler (v0.6.1)
-  // Consolidates Ad-Blocking, Tracking Protection, and Critical Mode security.
-  const blockList = settings.tracking === 'strict' ? AD_DOMAINS_STRICT : AD_DOMAINS_STANDARD;
-
-  if (!adblockerEnabled) {
-    // Only set our own handler if Ghostery isn't running to avoid conflict.
-    sess.webRequest.onBeforeRequest(null);
-    sess.webRequest.onBeforeRequest((details, callback) => {
-      // 1. Handle Critical Mode Security First
-      if (isCriticalMode) {
-        try {
-          const url = new URL(details.url);
-          const hostname = url.hostname.toLowerCase();
-          const protocol = url.protocol.toLowerCase();
-
-          if (protocol !== 'file:' && protocol !== 'data:' && protocol !== 'blob:') {
-            const isGithub = hostname === 'github.com' ||
-              hostname.endsWith('.github.com') ||
-              hostname.endsWith('.githubusercontent.com') ||
-              hostname.endsWith('.githubassets.com') ||
-              hostname.endsWith('.github.io');
-
-            if (!isGithub) {
-              console.warn('Leef Browser: Blocked in Critical Mode:', details.url);
-              return callback({ cancel: true });
-            }
-          }
-        } catch (e) { }
-      }
-
-      // 2. Handle Basic Ad-Blocking and Strict Tracking
-      const url = details.url;
-      if (settings.adBlockerMode === 'basic' || settings.tracking === 'strict') {
-        try {
-          const host = new URL(url).hostname;
-          if (blockList.some(domain => host.includes(domain))) {
-            return callback({ cancel: true });
-          }
-        } catch (e) { }
-      }
-
-      callback({ cancel: false });
-    });
-  }
+  // Always register our unified onBeforeRequest handler so Critical Mode and
+  // domain boundary checks are enforced even when Comprehensive AdBlocker is enabled.
+  registerUnifiedBeforeRequest(sess);
 
   // HTTPS-Only + AI Blocking via onBeforeSendHeaders — works alongside Ghostery
-  // because Ghostery only hooks onBeforeRequest, not onBeforeSendHeaders.
   sess.webRequest.onBeforeSendHeaders(null);
   sess.webRequest.onBeforeSendHeaders((details, callback) => {
     const url = details.url || '';
+
+    if (isCriticalMode || settings.criticalMode) {
+      if (!isAllowedInCriticalMode(url)) {
+        return callback({ cancel: true });
+      }
+    }
 
     if (url.startsWith('about:') || url.startsWith('file:') || url.startsWith('data:') || url.startsWith('blob:')) {
       return callback({ cancel: false });
@@ -1044,7 +1936,7 @@ ipcMain.on('apply-settings', async (event, settings) => {
     delete headers['X-Youtube-Edu-Filter'];
     delete headers['YouTube-Restrict'];
     delete headers['Accept-Language'];
-    
+
     // Strip Google Telemetry Headers (X-Client-Data)
     if (headers['X-Client-Data']) delete headers['X-Client-Data'];
     if (headers['x-client-data']) delete headers['x-client-data'];
@@ -1071,9 +1963,6 @@ ipcMain.on('apply-settings', async (event, settings) => {
   // HTTPS-Only redirect + AI blocking via onBeforeRequest complement
   const isBlockAI = settings.blockAIOverview === 'deep' || settings.blockAIOverview === 'hide' || settings.blockAIOverview === true;
   if (settings.httpsOnly || isBlockAI || settings.labs?.force_safe_off) {
-    // These are handled by Ghostery's pipeline safely by hooking into
-    // the webContents will-navigate event on the webview in renderer instead.
-    // Signal renderer to apply these via IPC
     if (mainWindow) {
       safeSend('apply-url-rules', {
         httpsOnly: settings.httpsOnly,
@@ -1083,62 +1972,9 @@ ipcMain.on('apply-settings', async (event, settings) => {
     }
   }
 
-
-
-  // Unified Permission Request Handler
-  sess.setPermissionRequestHandler((webContents, permission, callback, details) => {
-    let origin = '';
-    try { origin = new URL(details.requestingUrl).origin; } catch (e) { }
-
-    if (permission === 'notifications') {
-      const hostPerms = settings.sitePermissions && Object.prototype.hasOwnProperty.call(settings.sitePermissions, origin)
-        ? settings.sitePermissions[origin]
-        : undefined;
-      if (hostPerms && Object.prototype.hasOwnProperty.call(hostPerms, 'notifications') && hostPerms.notifications !== undefined) {
-        return callback(hostPerms.notifications);
-      }
-      return callback(settings.allowNotifications === true);
-    }
-
-    if (permission === 'media' || permission === 'geolocation') {
-      const hostPerms = settings.sitePermissions && Object.prototype.hasOwnProperty.call(settings.sitePermissions, origin)
-        ? settings.sitePermissions[origin]
-        : undefined;
-      if (hostPerms && Object.prototype.hasOwnProperty.call(hostPerms, permission) && hostPerms[permission] !== undefined) {
-        return callback(hostPerms[permission]);
-      }
-
-      // Dynamic Prompt
-      // Dynamic Prompt with 30s expiry to prevent memory leaks
-      const reqId = ++permReqId;
-      const timeout = setTimeout(() => {
-        if (Object.prototype.hasOwnProperty.call(permissionCallbacks, reqId)) {
-          permissionCallbacks[reqId](false);
-          delete permissionCallbacks[reqId];
-          console.log(`Permission request ${reqId} timed out.`);
-        }
-      }, 30000);
-
-      permissionCallbacks[reqId] = (granted) => {
-        clearTimeout(timeout);
-        callback(granted);
-      };
-
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        safeSend('permission-request', {
-          id: reqId,
-          permission,
-          origin
-        });
-      } else {
-        if (Object.prototype.hasOwnProperty.call(permissionCallbacks, reqId)) {
-          permissionCallbacks[reqId](false);
-        }
-      }
-    } else {
-      callback(true); // allow other benign permissions
-    }
-  });
+  // Unified Permission Request Handler (Default-Deny)
+  setupPermissionHandler(sess, settings);
+  setupPermissionHandler(session.defaultSession, settings);
 
   // Proxy Settings
   if (settings.proxyUrl) {
@@ -1152,7 +1988,7 @@ ipcMain.on('apply-settings', async (event, settings) => {
     if (settings.dohToggle) {
       app.configureHostResolver({
         secureDnsMode: 'secure',
-        secureDnsServers: [ settings.dohServer || 'https://cloudflare-dns.com/dns-query' ]
+        secureDnsServers: [settings.dohServer || 'https://cloudflare-dns.com/dns-query']
       });
     } else {
       app.configureHostResolver({
@@ -1165,11 +2001,14 @@ ipcMain.on('apply-settings', async (event, settings) => {
 });
 
 ipcMain.on('set-dns', (event, url) => {
+  if (!isTrustedSender(event)) return;
   try {
     if (url) {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'https:') return;
       app.configureHostResolver({
         secureDnsMode: 'secure',
-        secureDnsServers: [ url ]
+        secureDnsServers: [parsed.href]
       });
     } else {
       app.configureHostResolver({
@@ -1181,9 +2020,8 @@ ipcMain.on('set-dns', (event, url) => {
   }
 });
 
-
-
-ipcMain.on('refresh-adblock', async () => {
+ipcMain.on('refresh-adblock', async (event) => {
+  if (!isTrustedSender(event)) return;
   // Force re-download by deleting cache and re-initializing
   const cachePath = path.normalize(path.join(app.getPath('userData'), 'adblock-engine-v3.bin'));
   if (fs.existsSync(cachePath)) fs.unlinkSync(cachePath);
@@ -1198,58 +2036,104 @@ ipcMain.on('refresh-adblock', async () => {
   safeSend('adblock-status', 'updated');
 });
 
-ipcMain.on('manual-update-check', () => {
+ipcMain.on('manual-update-check', (event) => {
+  if (!isTrustedSender(event)) return;
   checkForUpdates(true);
 });
 
-ipcMain.on('restart-to-update', () => {
-  autoUpdater.quitAndInstall();
+ipcMain.on('restart-to-update', (event) => {
+  if (!isTrustedSender(event)) return;
+  if (process.platform === 'darwin') {
+    installMacUpdateAndRestart(true);
+    return;
+  }
+  clearPendingUpdateDir();
+  if (updateState.downloadedViaAutoUpdater) {
+    autoUpdater.quitAndInstall(false, true);
+  } else if (updateState.stagedInstallerPath && fs.existsSync(updateState.stagedInstallerPath)) {
+    const child = spawn(updateState.stagedInstallerPath, ['--updated'], {
+      detached: true,
+      stdio: 'ignore'
+    });
+    child.unref();
+    app.quit();
+  } else {
+    autoUpdater.quitAndInstall(false, true);
+  }
 });
 
-ipcMain.on('relaunch-app', () => {
+ipcMain.on('relaunch-app', (event) => {
+  if (!isTrustedSender(event)) return;
   app.relaunch();
   app.exit();
 });
 
-ipcMain.on('start-download', () => {
-  autoUpdater.downloadUpdate();
+ipcMain.on('start-download', async (event) => {
+  if (!isTrustedSender(event)) return;
+  if (hasValidStagedUpdate()) {
+    safeSend('update-downloaded', getPublicUpdateState());
+    broadcastUpdateState();
+    return;
+  }
+  if (updateState.status === 'downloading') {
+    safeSend('update-download-progress', getPublicUpdateState());
+    broadcastUpdateState();
+    return;
+  }
+  if (process.platform === 'darwin') {
+    await downloadMacUpdate();
+    return;
+  }
+  try {
+    updateState.status = 'downloading';
+    updateState.percent = 0;
+    broadcastUpdateState();
+    await autoUpdater.downloadUpdate();
+  } catch (err) {
+    console.error('Update download failed:', err);
+    updateState.status = 'error';
+    safeSend('update-available', 'error');
+    broadcastUpdateState();
+  }
 });
 
 ipcMain.on('permission-response', (event, data) => {
+  if (!isTrustedSender(event)) return;
   if (data && data.id && Object.prototype.hasOwnProperty.call(permissionCallbacks, data.id)) {
-    permissionCallbacks[data.id](data.granted);
+    permissionCallbacks[data.id](Boolean(data.granted));
     delete permissionCallbacks[data.id];
   }
 });
 
 ipcMain.on('update-closed-tabs-count', (event, count) => {
-  closedTabsCount = count;
+  if (!isTrustedSender(event)) return;
+  closedTabsCount = Number(count) || 0;
 });
 
 ipcMain.on('recovery-action', async (event, action) => {
+  if (!isTrustedSender(event)) return;
   if (!mainWindow) return;
 
   switch (action) {
     case 'reset-config':
-      // Clear Local Storage ( хирургически)
       const sess = session.fromPartition('persist:leef-session');
       await sess.clearStorageData({ storages: ['localstorage'] });
+      await session.defaultSession.clearStorageData({ storages: ['localstorage'] });
       app.relaunch();
       app.exit();
       break;
 
     case 'rebuild-appdata':
-      // Nuclear option
       const fullSess = session.fromPartition('persist:leef-session');
       await fullSess.clearStorageData();
       await fullSess.clearCache();
+      await session.defaultSession.clearStorageData();
+      await session.defaultSession.clearCache();
       app.relaunch();
       app.exit();
       break;
 
     case 'reset-window':
-      // Browser window defaults to 1200x800 on next relaunch. 
-      // For now, just re-center the recovery menu if it got moved.
       mainWindow.center();
       break;
 
@@ -1273,11 +2157,9 @@ ipcMain.on('recovery-action', async (event, action) => {
       break;
 
     case 'open-github':
-
       const githubUrl = 'https://github.com/git-QTech/leef/issues';
       if (process.platform === 'win32') {
         try {
-          // Force open in Edge to avoid looping back to a broken Leef
           execSync(`powershell -Command "Start-Process 'msedge.exe' -ArgumentList '${githubUrl}'"`);
         } catch (e) {
           shell.openExternal(githubUrl);
@@ -1288,52 +2170,61 @@ ipcMain.on('recovery-action', async (event, action) => {
       break;
 
     case 'continue':
-
       app.relaunch();
       app.exit();
       break;
-
   }
 });
 
-// Dynamic Localization for Main Process Context Menus
+// Dynamic Localization for Main Process Context Menus (loaded lazily per language)
 const MAIN_LOCALES = {};
-function loadMainLocales() {
-  try {
-    const localesDir = path.join(__dirname, 'locales');
-    if (fs.existsSync(localesDir)) {
-      const files = fs.readdirSync(localesDir);
-      for (const f of files) {
-        if (f.endsWith('.json')) {
-          const code = f.replace('.json', '').toLowerCase();
-          try {
-            MAIN_LOCALES[code] = JSON.parse(fs.readFileSync(path.join(localesDir, f), 'utf8'));
-          } catch (e) { }
-        }
-      }
+const LOCALES_DIR = path.join(__dirname, 'locales');
+
+function ensureMainLocale(lang) {
+  const code = (lang || 'en').toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(MAIN_LOCALES, code)) {
+    return MAIN_LOCALES[code];
+  }
+  const baseCode = code.includes('-') ? code.split('-')[0] : code;
+  for (const candidate of [code, baseCode]) {
+    if (Object.prototype.hasOwnProperty.call(MAIN_LOCALES, candidate)) {
+      if (candidate === code) return MAIN_LOCALES[candidate];
+      continue;
     }
-  } catch (err) { }
+    const filePath = path.join(LOCALES_DIR, `${candidate}.json`);
+    try {
+      if (fs.existsSync(filePath)) {
+        MAIN_LOCALES[candidate] = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        if (candidate === code) return MAIN_LOCALES[candidate];
+      } else {
+        MAIN_LOCALES[candidate] = null;
+      }
+    } catch (e) {
+      MAIN_LOCALES[candidate] = null;
+    }
+  }
+  return MAIN_LOCALES[code] || MAIN_LOCALES[baseCode] || null;
 }
-loadMainLocales();
 
 function tMain(key, lang = 'en', params = null) {
   if (!key) return '';
   const l = (lang || 'en').toLowerCase();
-  
+
   // Extract emoji prefix if present (e.g. "⬅️ Back" -> prefix "⬅️ ", searchKey "Back")
   const emojiMatch = key.match(/^([\p{Extended_Pictographic}\u2600-\u27BF\uFE0F\s]+)(.+)$/u);
   const prefix = emojiMatch ? emojiMatch[1] : '';
   const searchKey = emojiMatch ? emojiMatch[2].trim() : key;
 
   let trans = null;
-  if (MAIN_LOCALES[l]) {
-    trans = MAIN_LOCALES[l][key] || MAIN_LOCALES[l][searchKey];
+  const targetLocale = ensureMainLocale(l);
+  if (targetLocale) {
+    trans = targetLocale[key] || targetLocale[searchKey];
   }
-  if (!trans && (l === 'en-gb' || l === 'en-ca') && MAIN_LOCALES['en']) {
-    trans = MAIN_LOCALES['en'][key] || MAIN_LOCALES['en'][searchKey];
-  }
-  if (!trans && MAIN_LOCALES['en']) {
-    trans = MAIN_LOCALES['en'][key] || MAIN_LOCALES['en'][searchKey];
+  if (!trans && l !== 'en') {
+    const enLocale = ensureMainLocale('en');
+    if (enLocale) {
+      trans = enLocale[key] || enLocale[searchKey];
+    }
   }
 
   let finalStr = trans || key;
@@ -1351,6 +2242,7 @@ function tMain(key, lang = 'en', params = null) {
 }
 
 ipcMain.on('show-context-menu', (event, params) => {
+  if (!isTrustedSender(event) || !params || typeof params !== 'object') return;
   const lang = params.lang || 'en';
   const targetLang = lang.split('-')[0];
   const menu = new Menu();
@@ -1360,13 +2252,13 @@ ipcMain.on('show-context-menu', (event, params) => {
     menu.append(new MenuItem({
       label: tMain('⬅️ Back', lang),
       accelerator: 'Alt+Left',
-      enabled: params.editFlags.canGoBack || params.canGoBack,
+      enabled: (params.editFlags && params.editFlags.canGoBack) || params.canGoBack,
       click: () => event.sender.send('context-menu-command', { command: 'go-back' })
     }));
     menu.append(new MenuItem({
       label: tMain('➡️ Forward', lang),
       accelerator: 'Alt+Right',
-      enabled: params.editFlags.canGoForward || params.canGoForward,
+      enabled: (params.editFlags && params.editFlags.canGoForward) || params.canGoForward,
       click: () => event.sender.send('context-menu-command', { command: 'go-forward' })
     }));
     menu.append(new MenuItem({
@@ -1378,7 +2270,7 @@ ipcMain.on('show-context-menu', (event, params) => {
   }
 
   // Link actions
-  if (params.linkURL) {
+  if (params.linkURL && isSafeHttpUrl(params.linkURL)) {
     menu.append(new MenuItem({
       label: tMain('🔗 Open Link in New Tab', lang),
       click: () => event.sender.send('context-menu-command', { command: 'create-tab', url: params.linkURL })
@@ -1391,7 +2283,7 @@ ipcMain.on('show-context-menu', (event, params) => {
   }
 
   // Image actions
-  if (params.hasImageContents || params.mediaType === 'image') {
+  if ((params.hasImageContents || params.mediaType === 'image') && isSafeHttpUrl(params.srcURL)) {
     menu.append(new MenuItem({
       label: tMain('🖼️ Open Image in New Tab', lang),
       click: () => event.sender.send('context-menu-command', { command: 'create-tab', url: params.srcURL })
@@ -1399,7 +2291,7 @@ ipcMain.on('show-context-menu', (event, params) => {
     menu.append(new MenuItem({
       label: tMain('💾 Save Image As...', lang),
       click: () => {
-        if (mainWindow) mainWindow.webContents.downloadURL(params.srcURL);
+        if (mainWindow && isSafeHttpUrl(params.srcURL)) mainWindow.webContents.downloadURL(params.srcURL);
       }
     }));
     menu.append(new MenuItem({
@@ -1432,9 +2324,9 @@ ipcMain.on('show-context-menu', (event, params) => {
 
     const translateLabel = targetLang === 'nl' ? '🌐 Vertalen naar het Nederlands' :
       (targetLang === 'de' ? '🌐 Auf Deutsch übersetzen' :
-      (targetLang === 'fr' ? '🌐 Traduire en français' :
-      (targetLang === 'es' ? '🌐 Traducir al español' :
-      tMain('🌐 Translate to English', lang))));
+        (targetLang === 'fr' ? '🌐 Traduire en français' :
+          (targetLang === 'es' ? '🌐 Traducir al español' :
+            tMain('🌐 Translate to English', lang))));
 
     menu.append(new MenuItem({
       label: translateLabel,
@@ -1513,6 +2405,7 @@ ipcMain.on('show-context-menu', (event, params) => {
 });
 
 ipcMain.on('show-tab-context-menu', (event, data) => {
+  if (!isTrustedSender(event) || !data || typeof data !== 'object') return;
   const lang = data.lang || 'en';
   const menu = new Menu();
 
@@ -1578,44 +2471,56 @@ ipcMain.on('show-tab-context-menu', (event, data) => {
   menu.popup({ window: win });
 });
 
-ipcMain.on('show-item-in-folder', (event, path) => {
-  if (path) shell.showItemInFolder(path);
+ipcMain.on('show-item-in-folder', (event, targetPath) => {
+  if (!isTrustedSender(event)) return;
+  if (typeof targetPath !== 'string' || !targetPath) return;
+  const resolved = path.resolve(targetPath);
+  if (knownDownloadedFiles.has(resolved) && fs.existsSync(resolved)) {
+    shell.showItemInFolder(resolved);
+  } else {
+    console.warn('Leef Security: Blocked show-item-in-folder for untracked path:', targetPath);
+  }
 });
 
 ipcMain.on('pause-download', (event, id) => {
+  if (!isTrustedSender(event)) return;
   const item = activeDownloads.get(id);
   if (item && !item.isPaused()) item.pause();
 });
 
 ipcMain.on('resume-download', (event, id) => {
+  if (!isTrustedSender(event)) return;
   const item = activeDownloads.get(id);
   if (item && item.canResume()) item.resume();
 });
 
 ipcMain.on('cancel-download', (event, id) => {
+  if (!isTrustedSender(event)) return;
   const item = activeDownloads.get(id);
   if (item) item.cancel();
 });
 
 ipcMain.on('retry-download', (event, url) => {
-  if (mainWindow && !mainWindow.isDestroyed() && url) {
+  if (!isTrustedSender(event)) return;
+  if (mainWindow && !mainWindow.isDestroyed() && isSafeHttpUrl(url)) {
     mainWindow.webContents.downloadURL(url);
   }
 });
 
-
-ipcMain.on('clear-data', async () => {
+ipcMain.on('clear-data', async (event) => {
+  if (!isTrustedSender(event)) return;
   const sess = session.fromPartition('persist:leef-session');
   await sess.clearStorageData();
   await sess.clearCache();
 });
 
 ipcMain.on('clear-site-data', async (event, domain) => {
-  if (!domain) return;
+  if (!isTrustedSender(event)) return;
+  if (!domain || typeof domain !== 'string') return;
   const sess = session.fromPartition('persist:leef-session');
   try {
     const baseDomain = domain.startsWith('www.') ? domain.slice(4) : domain;
-    
+
     // Clear modern storage data (LocalStorage, IndexedDB, Cache, ServiceWorkers, etc)
     await sess.clearStorageData({ origin: 'https://' + domain });
     await sess.clearStorageData({ origin: 'http://' + domain });
@@ -1631,7 +2536,7 @@ ipcMain.on('clear-site-data', async (event, domain) => {
       url = url.replace(/:\/\/\./, '://');
       await sess.cookies.remove(url, cookie.name);
     }
-    
+
     // Flush the cookie store to disk to ensure immediate deletion
     await sess.cookies.flushStore();
   } catch (e) {
@@ -1640,8 +2545,9 @@ ipcMain.on('clear-site-data', async (event, domain) => {
 });
 
 ipcMain.on('generate-bug-log', (event, data = {}) => {
-  const settings = data.settings || {};
-  const labs = data.labs || {};
+  if (!isTrustedSender(event)) return;
+  const settings = (data && data.settings) || {};
+  const labs = (data && data.labs) || {};
   try {
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
     const filename = `leef-diagnostics-${timestamp}.txt`;
@@ -1697,6 +2603,7 @@ END OF LOG
 --------------------------------------------------`;
 
     fs.writeFileSync(path.normalize(filePath), logContent, 'utf8');
+    knownDownloadedFiles.add(path.resolve(filePath));
     event.sender.send('bug-log-generated', { success: true, filename });
   } catch (error) {
     console.error('Failed to generate bug log:', error);
@@ -1705,15 +2612,13 @@ END OF LOG
 });
 
 ipcMain.on('set-cpu-throttle', (event, data) => {
+  if (!isTrustedSender(event) || !data || typeof data !== 'object') return;
   const { webContentsId, factor } = data;
   if (factor < 1.0) console.log(`Leef Limiter: Setting CPU throttle for ${webContentsId} to ${factor}`);
   if (webContentsId) {
     const contents = webContents.fromId(webContentsId);
-    if (contents) {
+    if (contents && (!mainWindow || contents !== mainWindow.webContents)) {
       try {
-        // factor: 1.0 (no throttling) down to ~0.1 (extreme throttling)
-        // NOTE: setCPUThrottling is deprecated in modern Electron. 
-        // We now rely on native backgroundThrottling and process priority management.
         if (typeof contents.setBackgroundThrottling === 'function') {
           contents.setBackgroundThrottling(factor < 1.0);
         }
@@ -1725,6 +2630,7 @@ ipcMain.on('set-cpu-throttle', (event, data) => {
 });
 
 ipcMain.on('capture-page', async (event, data) => {
+  if (!isTrustedSender(event)) return;
   if (!mainWindow) return;
   try {
     const rect = data && data.rect ? data.rect : undefined;
@@ -1750,6 +2656,7 @@ ipcMain.on('capture-page', async (event, data) => {
     });
 
     fs.writeFileSync(path.normalize(filePath), buffer);
+    knownDownloadedFiles.add(path.resolve(filePath));
 
     safeSend('download-status', {
       id: dlId,
@@ -1767,17 +2674,23 @@ ipcMain.on('capture-page', async (event, data) => {
 });
 
 
-ipcMain.on('set-default-browser', () => {
+ipcMain.on('set-default-browser', (event) => {
+  if (!isTrustedSender(event)) return;
   app.setAsDefaultProtocolClient('http');
   app.setAsDefaultProtocolClient('https');
 });
 
 app.on('web-contents-created', (event, contents) => {
   const handleWindowOpen = ({ url, features, disposition }) => {
+    if (!isSafeHttpUrl(url)) {
+      console.warn('Blocking window.open for non-HTTP(S) URL:', url);
+      return { action: 'deny' };
+    }
+
     let requesterHost = '';
     let targetHost = '';
-    try { requesterHost = new URL(contents.getURL()).hostname; } catch(e) {}
-    try { targetHost = new URL(url).hostname; } catch(e) {}
+    try { requesterHost = new URL(contents.getURL()).hostname; } catch (e) { }
+    try { targetHost = new URL(url).hostname; } catch (e) { }
 
     if (!requesterHost && targetHost) {
       requesterHost = targetHost;
@@ -1793,10 +2706,8 @@ app.on('web-contents-created', (event, contents) => {
     const isAllowed = allowedPopupDomains.has(requesterHost) || (targetHost && allowedPopupDomains.has(targetHost));
 
     // 1. Detect if this is a legitimate popup (typical for Login/OAuth)
-    // - Features present (width/height defined by site)
-    // - Specific identity provider domains
     const isPopup = (features && features.length > 0);
-    
+
     const lowerUrl = url.toLowerCase();
     const isAuth = lowerUrl.includes('accounts.google.com') ||
       lowerUrl.includes('auth.services.adobe.com') ||
@@ -1815,9 +2726,11 @@ app.on('web-contents-created', (event, contents) => {
             backgroundColor: '#1c1c1c',
             icon: path.join(__dirname, 'images/icon.png'),
             webPreferences: {
-              preload: path.join(__dirname, 'preload.cjs'),
+              partition: 'persist:leef-session',
               contextIsolation: true,
-              nodeIntegration: false
+              nodeIntegration: false,
+              sandbox: true,
+              webSecurity: true
             }
           }
         };
@@ -1850,6 +2763,37 @@ app.on('web-contents-created', (event, contents) => {
   });
 
 
+  // Enforce strict security preferences on all attached <webview> guests
+  contents.on('will-attach-webview', (event, webPreferences, params) => {
+    delete webPreferences.preload;
+    delete webPreferences.preloadURL;
+    webPreferences.nodeIntegration = false;
+    webPreferences.nodeIntegrationInWorker = false;
+    webPreferences.nodeIntegrationInSubFrames = false;
+    webPreferences.contextIsolation = true;
+    webPreferences.sandbox = true;
+    webPreferences.plugins = false;
+    webPreferences.webSecurity = true;
+
+    if (params && params.src) {
+      try {
+        const parsed = new URL(params.src);
+        const proto = parsed.protocol.toLowerCase();
+        if (proto === 'file:') {
+          const expectedOffline = '/' + path.join(__dirname, 'offline.html').replace(/\\/g, '/').replace(/^\/+/, '');
+          const actualPath = decodeURIComponent(parsed.pathname).replace(/\\/g, '/');
+          if (actualPath.toLowerCase() !== expectedOffline.toLowerCase()) {
+            event.preventDefault();
+          }
+        } else if (proto !== 'http:' && proto !== 'https:' && proto !== 'about:' && proto !== 'view-source:') {
+          event.preventDefault();
+        }
+      } catch (e) {
+        event.preventDefault();
+      }
+    }
+  });
+
   // Explicitly enforce tab redirection on Webviews (Electron 30+ strict requirement)
   contents.on('did-attach-webview', (e, webContents) => {
     webContents.setWindowOpenHandler(handleWindowOpen);
@@ -1859,8 +2803,10 @@ app.on('web-contents-created', (event, contents) => {
 
 app.whenReady().then(async () => {
   try {
-    await runKeyCheck();
+    await keyCheckPromise;
+    cleanupAndRestoreUpdateState();
     createWindow();
+    setImmediate(() => ensureMainLocale(globalSettings.language || 'en'));
 
     // Unified Download Manager (v0.1.5) - Initialized once on boot
 
@@ -1889,6 +2835,8 @@ app.whenReady().then(async () => {
       });
 
 
+      let lastProgressSent = 0;
+
       item.on('updated', (event, state) => {
         if (state === 'interrupted') {
           safeSend('download-status', { id: dlId, status: 'interrupted' });
@@ -1896,14 +2844,20 @@ app.whenReady().then(async () => {
           if (item.isPaused()) {
             safeSend('download-status', { id: dlId, status: 'paused' });
           } else {
-            // Send progress update on every chunk received
-            safeSend('download-status', {
-              id: dlId,
-              received: item.getReceivedBytes(),
-              total: item.getTotalBytes(),
-              status: 'progressing',
-              state: state
-            });
+            // Throttle progress IPC updates to once per 80ms to avoid flooding renderer
+            const received = item.getReceivedBytes();
+            const total = item.getTotalBytes();
+            const now = Date.now();
+            if ((total > 0 && received === total) || now - lastProgressSent >= 80) {
+              lastProgressSent = now;
+              safeSend('download-status', {
+                id: dlId,
+                received,
+                total,
+                status: 'progressing',
+                state: state
+              });
+            }
           }
         }
       });
@@ -1912,10 +2866,14 @@ app.whenReady().then(async () => {
       item.once('done', (event, state) => {
         activeDownloads.delete(dlId);
         if (state === 'completed') {
+          const savePath = item.getSavePath();
+          if (savePath) {
+            knownDownloadedFiles.add(path.resolve(savePath));
+          }
           safeSend('download-status', {
             id: dlId,
             status: 'completed',
-            path: item.getSavePath()
+            path: savePath
           });
         } else {
           safeSend('download-status', { id: dlId, status: state === 'cancelled' ? 'cancelled' : 'failed' });
@@ -1930,7 +2888,10 @@ app.whenReady().then(async () => {
     // We'll wait for the renderer to apply-settings on boot, but we can check for updates
     if (!isRecoveryMode) {
       setTimeout(() => {
-        if (globalSettings.autoCheckUpdates !== false) {
+        if (hasValidStagedUpdate()) {
+          safeSend('update-downloaded', getPublicUpdateState());
+          broadcastUpdateState();
+        } else if (globalSettings.autoCheckUpdates !== false) {
           checkForUpdates();
         }
       }, 3000);
@@ -1944,6 +2905,14 @@ app.whenReady().then(async () => {
     } else {
       mainWindow.loadFile('recovery.html');
     }
+  }
+
+  if (process.platform === 'darwin') {
+    app.on('before-quit', () => {
+      if (hasValidStagedUpdate() && !macQuitInstallTriggered) {
+        installMacUpdateAndRestart(false);
+      }
+    });
   }
 
   app.on('activate', function () {
@@ -1963,14 +2932,20 @@ app.on('window-all-closed', function () {
   if (process.platform !== 'darwin') app.quit();
 });
 
-ipcMain.on('update-popup-rules', (event, { allowed, blocked }) => {
-  allowedPopupDomains = new Set(allowed || []);
-  blockedPopupDomains = new Set(blocked || []);
+ipcMain.on('update-popup-rules', (event, data) => {
+  if (!isTrustedSender(event) || !data || typeof data !== 'object') return;
+  const { allowed, blocked } = data;
+  allowedPopupDomains = new Set(Array.isArray(allowed) ? allowed : []);
+  blockedPopupDomains = new Set(Array.isArray(blocked) ? blocked : []);
   console.log('Main Process: Updated popup rules. Allowed:', allowedPopupDomains.size, 'Blocked:', blockedPopupDomains.size);
 });
 
 ipcMain.on('open-popup-window', (event, url) => {
-  if (!url) return;
+  if (!isTrustedSender(event)) return;
+  if (!isSafeHttpUrl(url)) {
+    console.warn('Main Process: Blocked popup window for non-HTTP(S) URL:', url);
+    return;
+  }
   console.log('Main Process: Explicitly opening popup window for:', url);
   const popupWin = new BrowserWindow({
     width: 800,
@@ -1978,18 +2953,23 @@ ipcMain.on('open-popup-window', (event, url) => {
     backgroundColor: '#1c1c1c',
     icon: path.join(__dirname, 'images/icon.png'),
     webPreferences: {
-      preload: path.join(__dirname, 'preload.cjs'),
+      partition: 'persist:leef-session',
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true
     }
   });
 
   popupWin.webContents.setWindowOpenHandler(({ url: nestedUrl, features }) => {
+    if (!isSafeHttpUrl(nestedUrl)) {
+      return { action: 'deny' };
+    }
     const isPopup = (features && features.length > 0);
     if (isPopup) {
       if (mainWindow && !mainWindow.isDestroyed()) {
         let requesterHost = '';
-        try { requesterHost = new URL(popupWin.webContents.getURL()).hostname; } catch(e) {}
+        try { requesterHost = new URL(popupWin.webContents.getURL()).hostname; } catch (e) { }
         mainWindow.webContents.send('popup-blocked', { url: nestedUrl, requester: requesterHost });
       }
       return { action: 'deny' };
@@ -2003,7 +2983,8 @@ ipcMain.on('open-popup-window', (event, url) => {
   popupWin.loadURL(url);
 });
 
-ipcMain.on('exit-html-fullscreen', () => {
+ipcMain.on('exit-html-fullscreen', (event) => {
+  if (!isTrustedSender(event)) return;
   if (mainWindow && mainWindow.isFullScreen()) {
     mainWindow.setFullScreen(false);
   }
